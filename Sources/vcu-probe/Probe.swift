@@ -4,6 +4,7 @@ import ApplicationServices
 let usage = """
 apps | windows <app> | capture <windowID> <out.png> | ax <pid> [maxDepth]
 press <pid> <index> | focus <pid> <index> | setvalue <pid> <index> <text>\npressby|focusby <pid> <role|*> <label> | setvalueby <pid> <role|*> <label> <text>
+find2 <pid> <role|*> <label> [--predicate] | textmatrix <pid> <role|*> <label> <text>
 key <pid> <keyname> [--tap] | type <pid> <text> [--tap] | click <pid> <globalX> <globalY> [--tap]
 lockstate | matrix <app> | lockprobe <pid> | hold <pid> <seconds> [--accessory]
 """
@@ -116,6 +117,13 @@ lockstate | matrix <app> | lockprobe <pid> | hold <pid> <seconds> [--accessory]
             default: try checked(AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, args[3] as CFString), "AXValue")
             }
             return ["status": "ok", "role": role, "visited": visited, "findMs": found]
+        case "find2":
+            try count(3...4)
+            guard args.count == 3 || args[3] == "--predicate" else { throw Failure(usage) }
+            return try find2(try pid(), role: args[1], label: args[2], predicate: args.count == 4)
+        case "textmatrix":
+            try count(4...4)
+            return try textMatrix(try pid(), role: args[1], label: args[2], text: args[3])
         case "key", "type", "click":
             let n = cmd == "click" ? 3 : 2
             try count(n...(n+1))
