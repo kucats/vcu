@@ -5,7 +5,7 @@ let usage = """
 apps | windows <app> | capture <windowID> <out.png> | ax <pid> [maxDepth]
 press <pid> <index> | focus <pid> <index> | setvalue <pid> <index> <text>\npressby|focusby <pid> <role|*> <label> | setvalueby <pid> <role|*> <label> <text>
 key <pid> <keyname> [--tap] | type <pid> <text> [--tap] | click <pid> <globalX> <globalY> [--tap]
-lockstate | matrix <app>
+lockstate | matrix <app> | lockprobe <pid> | hold <pid> <seconds> [--accessory]
 """
 @MainActor func matrix(_ app: String) async -> JSON {
     var rows = [JSON]()
@@ -152,12 +152,25 @@ lockstate | matrix <app>
         case "matrix":
             try count(1...1)
             return await matrix(args[0])
+        case "lockprobe":
+            try count(1...1)
+            return try lockProbe(pid())
+        case "hold":
+            try count(2...2)
+            guard let seconds = Int(args[1]), (1...3600).contains(seconds) else { throw Failure("Seconds must be 1...3600") }
+            return try hold(pid(), seconds: seconds)
         default: throw Failure(usage)
         }
     }
     @MainActor static func main() async {
         let start = now()
-        let args = Array(CommandLine.arguments.dropFirst())
+        var args = Array(CommandLine.arguments.dropFirst())
+        if let option = args.firstIndex(of: "--accessory") {
+            args.remove(at: option)
+            let app = NSApplication.shared
+            _ = app.setActivationPolicy(.accessory)
+            app.finishLaunching()
+        }
         let cmd = args.first ?? ""
         var json: JSON = ["command": cmd, "permissions": permissions()]
         var failed = false

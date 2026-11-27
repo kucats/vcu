@@ -1,4 +1,5 @@
 import ApplicationServices
+import AppKit
 import Foundation
 
 func readAX(_ element: AXUIElement, _ name: String) -> (AXError, CFTypeRef?) {
@@ -83,6 +84,117 @@ func tree(_ pid: pid_t, depth: Int, stopAt: Int? = nil) throws -> Tree {
         index += 1
     }
     return result
+}
+
+struct Reachability {
+    var nodes = 0
+    var webAreas = 0
+    var maxDepth = 0
+    var timedOut = false
+}
+
+/// Lightweight, time-bounded walk for lock-state experiments.
+func reachable(_ root: AXUIElement, budgetMs: Double = 2_000) -> Reachability {
+    AXUIElementSetMessagingTimeout(root, 0.25)
+    var result = Reachability()
+    var queue: [(AXUIElement, Int)] = [(root, 0)]
+    var seen: Set<AXUIElement> = [root]
+    let start = now()
+    var index = 0
+    while index < queue.count {
+        if elapsed(start) >= budgetMs { result.timedOut = true; break }
+        let (element, depth) = queue[index]
+        index += 1
+        result.nodes += 1
+        result.maxDepth = max(result.maxDepth, depth)
+        if (readAX(element, kAXRoleAttribute).1 as? String) == "AXWebArea" { result.webAreas += 1 }
+        let kids = axChildren(element, isApp: depth == 0 && index == 1).1
+        for child in kids where queue.count < 20_000 {
+            if seen.insert(child).inserted { queue.append((child, depth + 1)) }
+        }
+    }
+    return result
+}
+
+func errorCode(_ code: AXError) -> Int { Int(code.rawValue) }
+
+func lockProbe(_ pid: pid_t) throws -> JSON {
+    guard AXIsProcessTrusted() else { throw Failure("Accessibility preflight denied") }
+    let app = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(app, 0.5)
+    _ = AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+    _ = AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+    var attrs: JSON = [:]
+    for name in [kAXChildrenAttribute, kAXWindowsAttribute, kAXMainWindowAttribute, kAXFocusedWindowAttribute] {
+        let (code, raw) = readAX(app, name)
+        attrs[name as String] = ["code": errorCode(code), "count": (raw as? [AXUIElement])?.count ?? (raw == nil ? 0 : 1)]
+    }
+    let wins = try windows().filter { $0.pid == pid }
+    let axWindows = readAX(app, kAXWindowsAttribute).1 as? [AXUIElement] ?? []
+    let system = AXUIElementCreateSystemWide()
+    AXUIElementSetMessagingTimeout(system, 0.5)
+    var perWindow = [JSON]()
+    for win in wins {
+        let point = CGPoint(x: win.bounds.midX, y: win.bounds.midY)
+        var sysHit: AXUIElement?
+        let sysCode = AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &sysHit)
+        var appHit: AXUIElement?
+        let appCode = AXUIElementCopyElementAtPosition(app, Float(point.x), Float(point.y), &appHit)
+        let matching = axWindows.filter { (readAX($0, kAXTitleAttribute).1 as? String) == win.title }
+        let windowChildren = matching.map { element -> JSON in
+            let (childCode, children) = readAX(element, kAXChildrenAttribute)
+            let tree = reachable(element)
+            return ["children": ["code": errorCode(childCode), "count": (children as? [AXUIElement])?.count ?? 0],
+                    "reachableWithin2s": ["nodes": tree.nodes, "webAreas": tree.webAreas,
+                                          "maxDepth": tree.maxDepth, "timedOut": tree.timedOut]]
+        }
+        perWindow.append(["window": win.json, "center": ["x": point.x, "y": point.y],
+                          "systemHitTest": ["code": errorCode(sysCode), "hit": sysHit != nil],
+                          "appHitTest": ["code": errorCode(appCode), "hit": appHit != nil],
+                          "axWindowTitleMatches": matching.count, "axWindowResults": windowChildren])
+    }
+    return ["pid": pid, "appAttributes": attrs, "windows": perWindow]
+}
+
+nonisolated(unsafe) private var observerEventCount = 0
+private func observerCallback(_ observer: AXObserver, _ element: AXUIElement, _ notification: CFString, _ refcon: UnsafeMutableRawPointer?) {
+    observerEventCount += 1
+}
+
+func hold(_ pid: pid_t, seconds: Int) throws -> JSON {
+    guard AXIsProcessTrusted() else { throw Failure("Accessibility preflight denied") }
+    let app = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(app, 0.5)
+    _ = AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+    _ = AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+    var observer: AXObserver?
+    let createCode = AXObserverCreate(pid, observerCallback, &observer)
+    var registrations = [JSON]()
+    if createCode == .success, let observer {
+        for note in [kAXFocusedWindowChangedNotification, kAXWindowCreatedNotification,
+                     kAXUIElementDestroyedNotification, kAXFocusedUIElementChangedNotification] {
+            let code = AXObserverAddNotification(observer, app, note as CFString, nil)
+            registrations.append(["notification": note as String, "code": errorCode(code)])
+        }
+        CFRunLoopAddSource(CFRunLoopGetCurrent(), AXObserverGetRunLoopSource(observer), .defaultMode)
+    }
+    let until = Date().addingTimeInterval(TimeInterval(seconds))
+    let started = Date()
+    var samples = [JSON]()
+    while Date() < until {
+        let snapshot = reachable(app)
+        let sample: JSON = ["phase": "holdSample", "elapsedSeconds": Int(Date().timeIntervalSince(started)),
+                            "nodes": snapshot.nodes, "webAreas": snapshot.webAreas,
+                            "maxDepth": snapshot.maxDepth, "timedOut": snapshot.timedOut,
+                            "session": lockState()]
+        samples.append(sample)
+        if let data = try? JSONSerialization.data(withJSONObject: sample, options: [.sortedKeys, .withoutEscapingSlashes]) {
+            FileHandle.standardOutput.write(data + Data([10]))
+        }
+        CFRunLoopRunInMode(.defaultMode, min(5, max(0.1, until.timeIntervalSinceNow)), true)
+    }
+    return ["pid": pid, "seconds": seconds, "observerCreateCode": errorCode(createCode),
+            "registrations": registrations, "observerEvents": observerEventCount, "samples": samples]
 }
 
 /// Light breadth-first search: the first element whose role matches (or any role for "*") and whose
