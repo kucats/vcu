@@ -2,10 +2,13 @@ import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
 
-@MainActor func inputAllowed(_ pid: pid_t) throws {
+/// `semantic`: an accessibility action on one named element (AXPress, AXFocused, AXValue). It moves no pointer
+/// and types into nothing else, so it may run while the screen is locked (the 24 h Mac's normal state).
+/// Synthetic events (key, type, click) still need an unlocked console: they go wherever focus is.
+@MainActor func inputAllowed(_ pid: pid_t, semantic: Bool = false) throws {
     let state = session()
-    guard state["onConsole"] as? Bool == true, state["locked"] as? Bool == false else {
-        throw Failure("Input requires an active unlocked console session")
+    guard state["onConsole"] as? Bool == true, semantic || state["locked"] as? Bool == false else {
+        throw Failure(semantic ? "Input requires the console session" : "Synthetic input requires an active unlocked console session")
     }
     guard NSRunningApplication(processIdentifier: pid) != nil else { throw Failure("PID is not a running app") }
 }

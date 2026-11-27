@@ -3,7 +3,7 @@ import ApplicationServices
 
 let usage = """
 apps | windows <app> | capture <windowID> <out.png> | ax <pid> [maxDepth]
-press <pid> <index> | focus <pid> <index> | setvalue <pid> <index> <text>
+press <pid> <index> | focus <pid> <index> | setvalue <pid> <index> <text>\npressby|focusby <pid> <role|*> <label> | setvalueby <pid> <role|*> <label> <text>
 key <pid> <keyname> [--tap] | type <pid> <text> [--tap] | click <pid> <globalX> <globalY> [--tap]
 lockstate | matrix <app>
 """
@@ -89,23 +89,66 @@ lockstate | matrix <app>
             try count(n...n)
             guard let i = Int(args[1]), (0..<4096).contains(i) else { throw Failure("Invalid index") }
             let p = try pid()
-            try inputAllowed(p)
+            try inputAllowed(p, semantic: true)
             let dump = try tree(p, depth: 64, stopAt: i)
             guard i < dump.elements.count else { throw Failure("Index absent from fresh tree") }
             let el = dump.elements[i]
-            try inputAllowed(p)
+            try inputAllowed(p, semantic: true)
             switch cmd {
             case "press": try checked(AXUIElementPerformAction(el, kAXPressAction as CFString), "AXPress")
             case "focus": try checked(AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue), "AXFocused")
             default: try checked(AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, args[2] as CFString), "AXValue")
             }
             return ["status": "ok", "index": i]
+        case "pressby", "focusby", "setvalueby":
+            // <pid> <AXRole|*> <label substring> [value]: find and act in one walk (indices are not stable across walks)
+            let n = cmd == "setvalueby" ? 4 : 3
+            try count(n...n)
+            let p = try pid()
+            try inputAllowed(p, semantic: true)
+            let t0 = now()
+            guard let (el, role, visited) = try findElement(p, role: args[1], text: args[2]) else { throw Failure("No \(args[1]) labelled '\(args[2])'") }
+            let found = elapsed(t0)
+            try inputAllowed(p, semantic: true)
+            switch cmd {
+            case "pressby": try checked(AXUIElementPerformAction(el, kAXPressAction as CFString), "AXPress")
+            case "focusby": try checked(AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue), "AXFocused")
+            default: try checked(AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, args[3] as CFString), "AXValue")
+            }
+            return ["status": "ok", "role": role, "visited": visited, "findMs": found]
         case "key", "type", "click":
             let n = cmd == "click" ? 3 : 2
             try count(n...(n+1))
             let tap = args.count == n + 1
             guard !tap || args.last == "--tap" else { throw Failure(usage) }
             return try send(cmd, pid: pid(), args: Array(args[1..<n]), tap: tap)
+        case "rootprobe":
+            // <pid> <x> <y>: which routes to an app's windows answer (locked-screen research)
+            try count(3...3)
+            let p = try pid()
+            let app = AXUIElementCreateApplication(p)
+            AXUIElementSetMessagingTimeout(app, 2)
+            _ = AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+            var out = JSON()
+            for name in ["AXChildren", "AXWindows", "AXMainWindow", "AXFocusedWindow", "AXChildrenInNavigationOrder", "AXFocusedUIElement", "AXExtrasMenuBar"] {
+                let (code, raw) = readAX(app, name)
+                let n = (raw as? [AXUIElement])?.count ?? (raw == nil ? 0 : 1)
+                out[name] = ["code": Int(code.rawValue), "count": n]
+            }
+            var hit: AXUIElement?
+            let sys = AXUIElementCreateSystemWide()
+            let code = AXUIElementCopyElementAtPosition(sys, Float(args[1]) ?? 0, Float(args[2]) ?? 0, &hit)
+            var chain = [String]()
+            var cur = hit
+            while let e = cur, chain.count < 40 {
+                let role = readAX(e, kAXRoleAttribute).1 as? String ?? "?"
+                let label = (readAX(e, kAXDescriptionAttribute).1 as? String) ?? (readAX(e, kAXTitleAttribute).1 as? String) ?? ""
+                var epid: pid_t = 0; AXUIElementGetPid(e, &epid)
+                chain.append("\(role) pid=\(epid) \(label.prefix(40))")
+                cur = readAX(e, kAXParentAttribute).1.map { $0 as! AXUIElement }
+            }
+            out["hitTest"] = ["code": Int(code.rawValue), "chain": chain]
+            return out
         case "matrix":
             try count(1...1)
             return await matrix(args[0])
