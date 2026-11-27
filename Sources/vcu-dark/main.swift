@@ -52,7 +52,7 @@ let ok = IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySle
                                      "vcu-dark: agents keep the GUI; panel dark while the user is away" as CFString, &assertion)
 var saved: Float = 0.5
 var dark = false
-func restore(_ why: String) {
+@MainActor func restore(_ why: String) {
     if dark { _ = setB(display, saved); dark = false; log(["event": "restored", "brightness": saved, "why": why]) }
 }
 for sig in [SIGINT, SIGTERM, SIGHUP] { signal(sig) { _ in

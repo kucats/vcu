@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.kucats.vcud</string>
+  <key>ProgramArguments</key><array><string>__VCU_HOME__/opt/vcu/vcud</string></array>
+  <key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>__VCU_HOME__/Library/Logs/vcud.log</string>
+  <key>StandardErrorPath</key><string>__VCU_HOME__/Library/Logs/vcud-error.log</string>
+</dict></plist>
