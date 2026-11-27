@@ -7,6 +7,7 @@ press <pid> <index> | focus <pid> <index> | setvalue <pid> <index> <text>\npress
 find2 <pid> <role|*> <label> [--predicate] | textmatrix <pid> <role|*> <label> <text>
 key <pid> <keyname> [--tap] | type <pid> <text> [--tap] | click <pid> <globalX> <globalY> [--tap]
 lockstate | matrix <app> | lockprobe <pid> | hold <pid> <seconds> [--accessory]
+movewin <pid> <title substring> <displayID> | capture-display <displayID> <out.png>
 """
 @MainActor func matrix(_ app: String) async -> JSON {
     var rows = [JSON]()
@@ -78,6 +79,32 @@ lockstate | matrix <app> | lockprobe <pid> | hold <pid> <seconds> [--accessory]
             try count(2...2)
             guard let id = CGWindowID(args[0]), id > 0 else { throw Failure("Expected positive window ID") }
             return await capture(id, output: URL(fileURLWithPath: args[1]))
+        case "capture-display":
+            try count(2...2)
+            guard let id = CGDirectDisplayID(args[0]), id > 0 else { throw Failure("Expected positive display ID") }
+            return await captureDisplay(id, output: URL(fileURLWithPath: args[1]))
+        case "movewin":
+            try count(3...3)
+            guard let displayID = CGDirectDisplayID(args[2]), displayID > 0,
+                  CGDisplayIsOnline(displayID) != 0 else { throw Failure("Expected online display ID") }
+            let p = try pid()
+            guard AXIsProcessTrusted() else { throw Failure("Accessibility preflight denied") }
+            let candidates = try windows().filter { $0.pid == p && ($0.title ?? "").localizedCaseInsensitiveContains(args[1]) && $0.layer == 0 }
+            guard candidates.count == 1, let win = candidates.first else { throw Failure("Expected exactly one matching layer-zero window; found \(candidates.count)") }
+            guard let match = try findElement(p, role: "AXWindow", text: args[1]) else { throw Failure("No matching AX window") }
+            let element = match.0
+            let frame = CGDisplayBounds(displayID)
+            let target = CGPoint(x: frame.minX + 40, y: frame.minY + 40)
+            var requested = target
+            guard let position = AXValueCreate(.cgPoint, &requested) else { throw Failure("Could not create AXPosition value") }
+            try checked(AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, position), "AXPosition")
+            guard let raw = readAX(element, kAXPositionAttribute).1 else { throw Failure("Could not read back AXPosition") }
+            var actual = CGPoint.zero
+            guard AXValueGetValue(raw as! AXValue, .cgPoint, &actual) else { throw Failure("Could not decode read-back AXPosition") }
+            let after = try windows().first { $0.id == win.id }
+            return ["status": "ok", "pid": p, "windowID": win.id, "title": nullable(win.title), "displayID": displayID,
+                    "requestedAXPosition": ["x": target.x, "y": target.y], "AXPosition": ["x": actual.x, "y": actual.y],
+                    "CGWindowBounds": after?.json["bounds"] ?? NSNull()]
         case "ax":
             try count(1...2)
             guard let depth = Int(args.count == 2 ? args[1] : "6"), (0...64).contains(depth)
