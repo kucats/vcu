@@ -38,16 +38,18 @@ func forward(_ method: String, _ params: Any) -> Any {
     return obj["result"] ?? [:]
 }
 let tools: [[String: Any]] = [
+    ("pressKey", "Post a named key or letter to the app's focused control",
+     ["app": "string", "key": "key", "handle": "string", "modifiers": "modifiers", "repeat": "repeat"]),
     ("status", "Get daemon, permissions, display and session state", [:]),
     ("apps", "List allowed running apps", [:]),
     ("windows", "List windows for an allowed app", ["app": "string"]),
     (
-        "find", "Find a role and accessible label substring; returns an ephemeral locator",
-        ["app": "string", "role": "string", "label": "string", "nth": "integer"]
+        "find", "Find a role with optional label substring, exact identifier and DOM class token",
+        ["app": "string", "role": "string", "label": "string", "identifier": "string", "domClass": "string", "nth": "integer"]
     ),
     (
         "press", "Press a located element and verify AXPress accepted",
-        ["app": "string", "handle": "string", "label": "string"]
+        ["app": "string", "handle": "string", "label": "string", "ifValue": "condition"]
     ),
     ("focus", "Focus a located element", ["app": "string", "handle": "string", "label": "string"]),
     (
@@ -68,7 +70,7 @@ let tools: [[String: Any]] = [
     ),
     (
         "snapshot", "Return a compact role/label/frame snapshot",
-        ["app": "string", "maxNodes": "integer", "roles": "array"]
+        ["app": "string", "maxNodes": "integer", "roles": "array", "under": "string", "maxDepth": "integer"]
     ),
     (
         "moveToAgentDisplay", "Move a named app window to the agent display",
@@ -83,18 +85,27 @@ let tools: [[String: Any]] = [
     ), ("kill", "Stop actions and release power/display resources", [:]),
 ].map { name, description, props in
     let properties = props.mapValues { t -> [String: Any] in
-        t == "array"
-            ? ["type": "array", "items": ["type": "string"]]
-            : ["type": t == "integer" ? "integer" : "string"]
+        switch t {
+        case "array": return ["type": "array", "items": ["type": "string"]]
+        case "key": return ["type": "string", "enum": KeyName.names]
+        case "modifiers":
+            return ["type": "array", "items": ["type": "string", "enum": ["cmd", "shift", "option", "control"]]]
+        case "repeat": return ["type": "integer", "minimum": 1, "maximum": 20]
+        case "condition":
+            return ["type": "object", "required": ["handle", "equals"],
+                    "properties": ["handle": ["type": "string"], "equals": ["type": "string"]]]
+        default: return ["type": t]
+        }
     }
+    var optional: Set<String> = ["nth", "maxNodes", "roles", "label", "identifier", "domClass",
+                                 "maxDepth", "under", "modifiers", "repeat", "ifValue"]
+    if name == "pressKey" { optional.insert("handle") }
     return [
         "name": name, "description": description,
         "inputSchema": [
             "type": "object", "properties": properties,
-            "required": Array(properties.keys).filter {
-                // handle and label are alternatives: pass one of them.
-                !["nth", "maxNodes", "roles", "handle", "label"].contains($0)
-            }, "additionalProperties": false,
+            "required": properties.keys.filter { !optional.contains($0) }.sorted(),
+            "additionalProperties": false,
         ],
     ]
 }

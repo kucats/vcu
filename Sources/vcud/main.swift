@@ -53,7 +53,15 @@ final class Engine {
     var darkEnabled = true, assertion: IOPMAssertionID = 0, savedBrightness: Float = 0.5, dark = false
     var running = true, killed = false, lastIdle = 0.0, audit: Audit!
     var wakeAssertions: Set<IOPMAssertionID> = [], originalPositions: [String: CGPoint] = [:]
-    var handles: [String: (pid_t, AXUIElement, String, String)] = [:]
+    struct Handle {
+        let pid: pid_t
+        let element: AXUIElement
+        let role: String
+        let label: String
+        let labelDepth: Int
+    }
+    var handles: [String: Handle] = [:]
+    var handleOrder: [String] = []
     var virtualReady = false
     init() throws {
         try Foundation.FileManager().createDirectory(
@@ -174,53 +182,123 @@ final class Engine {
         _ = AXUIElementCopyAttributeValue(e, k as CFString, &v)
         return v
     }
-    func children(_ e: AXUIElement, _ app: Bool) -> [AXUIElement] {
-        var a = (attr(e, kAXChildrenAttribute) as? [AXUIElement]) ?? []
-        if app { a += (attr(e, kAXWindowsAttribute) as? [AXUIElement]) ?? [] }
-        return a
-    }
-    func text(_ e: AXUIElement) -> String {
-        let role = attr(e, kAXRoleAttribute) as? String ?? ""
-        for k in [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute] {
-            if role == "AXSecureTextField" && k == kAXValueAttribute { continue }
-            if let s = attr(e, k) as? String { return s }
-        }
-        return ""
-    }
     struct Node {
         let e: AXUIElement
         let parent: Int
         let role: String
-        let label: String
-        let frame: Obj
+        var label: String
+        // Editable nodes use a value-independent label to validate their handles.
+        var identityLabel: String
+        var labelDepth = 0
+        let details: Obj
+        var fields: Obj { details.merging(["role": role, "label": label]) { _, new in new } }
     }
-    func walk(_ pid: pid_t, limit: Int = 5000) -> [Node] {
-        let rt = root(pid)
-        var q: [(AXUIElement, Int)] = [(rt, -1)]
-        var out = [Node]()
+
+    func attributes(_ element: AXUIElement, _ keys: [String]) -> Obj {
+        var raw: CFArray?
+        guard AXUIElementCopyMultipleAttributeValues(element, keys as CFArray, [], &raw) == .success,
+              let values = raw as? [Any] else { return [:] }
+        // Unsupported attributes are returned as AXValue instances of type axError.
+        return Dictionary(uniqueKeysWithValues: zip(keys, values))
+    }
+
+    func walk(_ pid: pid_t, under: AXUIElement? = nil, limit: Int = 5000, maxDepth: Int = .max) -> [Node] {
+        let rt = under ?? root(pid)
+        var queue: [(AXUIElement, Int, Int)] = [(rt, -1, 0)]
         var seen: Set<AXUIElement> = [rt]
-        var i = 0
-        while i < q.count && i < limit {
-            let (e, p) = q[i]
-            let role = attr(e, kAXRoleAttribute) as? String ?? "unknown"
-            let label = text(e)
+        var nodes: [Node] = []
+        let keys = ["AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXPlaceholderValue",
+                    "AXHelp", "AXTitleUIElement", "AXIdentifier", "AXDOMIdentifier", "AXDOMClassList",
+                    "AXRoleDescription", "AXEnabled", "AXFocused", "AXHidden", "AXMinimized", "AXPosition", "AXSize"]
+        while nodes.count < queue.count {
+            let i = nodes.count
+            let (e, parent, depth) = queue[i]
+            var attrs = attributes(e, keys)
+            let role = attrs["AXRole"] as? String ?? "unknown"
+            let subrole = attrs["AXSubrole"] as? String
+            if role != "unknown" && role != "AXSecureTextField" && subrole != "AXSecureTextField" {
+                attrs["AXValue"] = attr(e, kAXValueAttribute) as? String
+            }
+            if let title = attrs["AXTitleUIElement"], CFGetTypeID(title as CFTypeRef) == AXUIElementGetTypeID() {
+                attrs["relatedTitle"] = attr(title as! AXUIElement, kAXTitleAttribute) as? String
+            }
+            let label = AccessibleLabel.own(attrs)
             var pos = CGPoint.zero
             var size = CGSize.zero
-            if let v = attr(e, kAXPositionAttribute) {
+            if let v = attrs["AXPosition"], CFGetTypeID(v as CFTypeRef) == AXValueGetTypeID() {
                 _ = AXValueGetValue(v as! AXValue, .cgPoint, &pos)
             }
-            if let v = attr(e, kAXSizeAttribute) { _ = AXValueGetValue(v as! AXValue, .cgSize, &size) }
-            out.append(
-                Node(
-                    e: e, parent: p, role: role, label: label,
-                    frame: ["x": pos.x, "y": pos.y, "width": size.width, "height": size.height]))
-            for c in children(e, i == 0) where seen.insert(c).inserted && q.count < limit {
-                q.append((c, i))
+            if let v = attrs["AXSize"], CFGetTypeID(v as CFTypeRef) == AXValueGetTypeID() {
+                _ = AXValueGetValue(v as! AXValue, .cgSize, &size)
             }
-            i += 1
+            var details: Obj = ["frame": ["x": pos.x, "y": pos.y, "width": size.width, "height": size.height]]
+            details["roleDescription"] = attrs["AXRoleDescription"] as? String
+            details["subrole"] = subrole
+            details["identifier"] = attrs["AXIdentifier"] as? String
+            details["domIdentifier"] = attrs["AXDOMIdentifier"] as? String
+            details["domClassList"] = attrs["AXDOMClassList"] as? [String]
+            details["enabled"] = attrs["AXEnabled"] as? Bool
+            details["focused"] = attrs["AXFocused"] as? Bool
+            details["hidden"] = attrs["AXHidden"] as? Bool
+            details["minimized"] = attrs["AXMinimized"] as? Bool
+            var identity = label
+            if ["AXTextArea", "AXTextField", "AXComboBox"].contains(role) {
+                attrs.removeValue(forKey: "AXValue")
+                identity = AccessibleLabel.own(attrs)
+            }
+            nodes.append(Node(e: e, parent: parent, role: role, label: label, identityLabel: identity, details: details))
+            guard depth < maxDepth, queue.count < limit else { continue }
+            var kids = attr(e, kAXChildrenAttribute) as? [AXUIElement] ?? []
+            if role == "AXApplication" { kids += attr(e, kAXWindowsAttribute) as? [AXUIElement] ?? [] }
+            for child in kids {
+                if queue.count >= limit { break }
+                if seen.insert(child).inserted { queue.append((child, i, depth + 1)) }
+            }
         }
-        return out
+        let descendantLabels = AccessibleLabel.descendantLabels(nodes.map { ($0.role, $0.label, $0.parent) })
+        for (index, label) in descendantLabels {
+            nodes[index].label = label
+            nodes[index].identityLabel = label
+            nodes[index].labelDepth = 3
+        }
+        return nodes
     }
+
+    func remember(_ n: Node, pid: pid_t) -> String {
+        if handleOrder.count >= 8192 {
+            for id in handleOrder.prefix(1024) { handles.removeValue(forKey: id) }
+            handleOrder.removeFirst(1024)
+        }
+        let id = UUID().uuidString
+        handles[id] = Handle(pid: pid, element: n.e, role: n.role, label: n.identityLabel, labelDepth: n.labelDepth)
+        handleOrder.append(id)
+        return id
+    }
+
+    func resolve(_ h: String, pid: pid_t, verifyLabel: Bool = true) throws -> AXUIElement {
+        guard let saved = handles[h], saved.pid == pid,
+              attr(saved.element, kAXRoleAttribute) as? String == saved.role else {
+            throw fail("Locator expired; call find again")
+        }
+        // A retained Electron element may still answer attribute requests after detachment.
+        var element = saved.element
+        var seen: Set<AXUIElement> = []
+        let appElement = AXUIElementCreateApplication(pid)
+        while !CFEqual(element, appElement) {
+            guard seen.insert(element).inserted, let parent = attr(element, kAXParentAttribute),
+                  CFGetTypeID(parent as CFTypeRef) == AXUIElementGetTypeID() else {
+                throw fail("Locator detached; call find again")
+            }
+            element = parent as! AXUIElement
+        }
+        // Editable controls can acquire a different AXValue-derived label after typing.
+        if verifyLabel {
+            let current = walk(pid, under: saved.element, limit: 1000, maxDepth: saved.labelDepth).first
+            guard current?.identityLabel == saved.label else { throw fail("Locator label changed; call find again") }
+        }
+        return saved.element
+    }
+
     func locator(_ n: Node, _ nodes: [Node], app: String, pid: pid_t, window: String) -> Obj {
         var path = [String]()
         var p = nodes.firstIndex(where: { $0.e == n.e }) ?? 0
@@ -231,12 +309,10 @@ final class Engine {
             guardCount += 1
         }
         path.reverse()
-        let h = UUID().uuidString
-        handles[h] = (pid, n.e, n.role, n.label)
-        return [
-            "handle": h, "app": app, "pid": pid, "windowTitle": window, "role": n.role, "label": n.label,
-            "pathOfRoles": path, "frame": n.frame,
-        ]
+        return n.fields.merging([
+            "handle": remember(n, pid: pid), "app": app, "pid": pid, "windowTitle": window,
+            "pathOfRoles": path,
+        ]) { _, new in new }
     }
     @MainActor func call(_ method: String, _ p: Obj) async throws -> Any {
         checkKill()
@@ -247,7 +323,7 @@ final class Engine {
             return ["status": "killed"]
         case "status":
             return [
-                "running": running, "killed": killed, "session": session(), "darkButAwake": darkEnabled,
+                "supportsPressKey": true, "running": running, "killed": killed, "session": session(), "darkButAwake": darkEnabled,
                 "agentDisplay": virtualReady ? Int(VCUDisplayID()) : 0,
                 "allowedApps": Array(allowed).sorted(),
                 "permissions": [
@@ -268,11 +344,17 @@ final class Engine {
         case "find":
             let id = try required(p, "app")
             let role = try required(p, "role")
-            let label = try required(p, "label")
+            let label = try p["label"].map { _ in try required(p, "label") } ?? ""
+            let identifier = try p["identifier"].map { _ in try required(p, "identifier") }
+            let domClass = try p["domClass"].map { _ in try required(p, "domClass") }
             let a = try app(id)
             let nodes = walk(a.processIdentifier)
-            let matches = nodes.filter {
-                $0.role == role && $0.label.localizedCaseInsensitiveContains(label)
+            let matches = nodes.filter { node in
+                let ids = [node.details["identifier"] as? String, node.details["domIdentifier"] as? String]
+                let classes = node.details["domClassList"] as? [String] ?? []
+                return node.role == role && (label.isEmpty || node.label.localizedCaseInsensitiveContains(label))
+                    && (identifier.map { ids.contains($0) } ?? true)
+                    && (domClass.map { classes.contains($0) } ?? true)
             }
             let nth = p["nth"] as? Int ?? 0
             guard matches.indices.contains(nth) else { throw fail("No matching element") }
@@ -286,11 +368,33 @@ final class Engine {
             let a = try app(id)
             let max = min(1000, max(1, p["maxNodes"] as? Int ?? 200))
             let filter = Set(p["roles"] as? [String] ?? [])
-            let ns = walk(a.processIdentifier, limit: max)
+            let depth = try integer(p, "maxDepth", default: .max, range: 0...Int.max)
+            let under = try p["under"].map { _ in try resolve(required(p, "under"), pid: a.processIdentifier, verifyLabel: false) }
+            let ns = walk(a.processIdentifier, under: under, limit: max, maxDepth: depth)
             return ns.enumerated().compactMap { i, n -> Obj? in
                 if !filter.isEmpty && !filter.contains(n.role) { return nil }
-                return ["index": i, "role": n.role, "label": n.label, "frame": n.frame]
+                return n.fields.merging(["index": i, "parent": n.parent, "handle": remember(n, pid: a.processIdentifier)]) { _, new in new }
             }
+        case "pressKey":
+            let a = try app(required(p, "app"))
+            guard let code = try KeyName.code(required(p, "key")) else { throw fail("Unsupported key") }
+            let count = try integer(p, "repeat", default: 1, range: 1...20)
+            guard let names = (p["modifiers"] ?? []) as? [String] else { throw fail("Expected modifiers array") }
+            let modifiers: [String: CGEventFlags] = ["cmd": .maskCommand, "shift": .maskShift,
+                                                     "option": .maskAlternate, "control": .maskControl]
+            var flags = CGEventFlags()
+            for name in names {
+                guard let modifier = modifiers[name] else { throw fail("Unsupported modifier") }
+                flags.insert(modifier)
+            }
+            let target = try p["handle"].map { _ in try resolve(required(p, "handle"), pid: a.processIdentifier) }
+            for _ in 0..<count {
+                if let target, attr(target, kAXFocusedAttribute) as? Bool != true {
+                    throw fail("Key target lost focus")
+                }
+                try postKey(code, flags, pid: a.processIdentifier)
+            }
+            return ["status": "posted"]
         case "press", "focus", "setValue", "readValue", "clearText", "typeText":
             return try await action(method, p)
         case "moveToAgentDisplay", "moveBack":
@@ -370,13 +474,18 @@ final class Engine {
         let id = try required(p, "app")
         let h = try required(p, "handle")
         let a = try app(id)
-        guard let (pid, original, role, label) = handles[h], pid == a.processIdentifier else {
-            throw fail("Locator expired; call find again")
-        }
-        let n = walk(pid).first { $0.e == original && $0.role == role && $0.label == label }
-        guard let e = n?.e else { throw fail("Locator expired after AX tree change; call find again") }
-        if method == "readValue" { return ["value": attr(e, kAXValueAttribute) as? String ?? ""] }
+        let pid = a.processIdentifier
+        let e = try resolve(h, pid: pid)
+        if method == "readValue" { return ["value": try readString(e) ?? ""] }
         if method == "press" {
+            if p["ifValue"] != nil {
+                guard let condition = p["ifValue"] as? Obj else { throw fail("Invalid ifValue") }
+                let field = try resolve(required(condition, "handle"), pid: pid)
+                let expected = try required(condition, "equals")
+                guard let actual = try readString(field), actual.utf8.elementsEqual(expected.utf8) else {
+                    throw fail("Prompt target changed")
+                }
+            }
             let c = AXUIElementPerformAction(e, kAXPressAction as CFString)
             guard c == .success else { throw fail("AXPress error \(c.rawValue)") }
             return ["status": "ok"]
@@ -393,25 +502,13 @@ final class Engine {
             guard c == .success && v == s else { throw fail("setValue read-back mismatch") }
             return ["status": "ok", "value": v]
         }
-        guard session()["syntheticInput"] as? Bool == true, CGPreflightPostEventAccess() else {
-            throw fail("Synthetic input requires unlocked console and Post Events permission")
-        }
+        try requirePosting()
         let ev = CGEventSource(stateID: .privateState)
-        let cmd = CGEventFlags.maskCommand
-        func key(_ code: CGKeyCode, _ flags: CGEventFlags = []) {
-            let d = CGEvent(keyboardEventSource: ev, virtualKey: code, keyDown: true)
-            let u = CGEvent(keyboardEventSource: ev, virtualKey: code, keyDown: false)
-            d?.flags = flags
-            u?.flags = flags
-            d?.postToPid(pid)
-            usleep(10_000)
-            u?.postToPid(pid)
-        }
         if method == "clearText" {
             let before = attr(e, kAXValueAttribute) as? String ?? ""
             try focusElement(e)
-            key(0, cmd)
-            key(51)
+            try postKey(0, .maskCommand, pid: pid)
+            try postKey(51, [], pid: pid)
             let (after, settled) = waitForStableValue(e, timeout: 3)
             return [
                 "status": "ok", "cleared": settled && after.isEmpty, "valueLength": after.count,
@@ -434,6 +531,36 @@ final class Engine {
         }
         let (last, _) = waitForStableValue(e, timeout: 3)
         return ["contains": last.contains(s), "valueLength": last.count]
+    }
+    func integer(_ params: Obj, _ key: String, default fallback: Int, range: ClosedRange<Int>) throws -> Int {
+        guard let raw = params[key] else { return fallback }
+        guard CFGetTypeID(raw as CFTypeRef) != CFBooleanGetTypeID(), let value = raw as? Int,
+              range.contains(value) else { throw fail("Invalid integer parameter \(key)") }
+        return value
+    }
+    func readString(_ e: AXUIElement) throws -> String? {
+        guard attr(e, kAXRoleAttribute) as? String != "AXSecureTextField",
+              attr(e, kAXSubroleAttribute) as? String != "AXSecureTextField" else {
+            throw fail("Secure value unavailable")
+        }
+        return attr(e, kAXValueAttribute) as? String
+    }
+    func requirePosting() throws {
+        guard session()["syntheticInput"] as? Bool == true, CGPreflightPostEventAccess() else {
+            throw fail("Synthetic input requires unlocked console and Post Events permission")
+        }
+    }
+    func postKey(_ code: CGKeyCode, _ flags: CGEventFlags, pid: pid_t) throws {
+        try requirePosting()
+        let source = CGEventSource(stateID: .privateState)
+        guard let down = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false)
+        else { throw fail("Could not create key event") }
+        down.flags = flags
+        up.flags = flags
+        down.postToPid(pid)
+        usleep(10_000)
+        up.postToPid(pid)
     }
     func waitForStableValue(_ e: AXUIElement, timeout: Double) -> (String, Bool) {
         let until = Date().addingTimeInterval(timeout)
@@ -545,6 +672,7 @@ nonisolated(unsafe) var stopRequested = false
 @main struct Daemon {
     @MainActor static func main() async {
         do {
+            signal(SIGPIPE, SIG_IGN)
             signal(SIGINT) { _ in stopRequested = true }
             signal(SIGTERM) { _ in stopRequested = true }
             signal(SIGHUP) { _ in stopRequested = true }
@@ -620,7 +748,15 @@ nonisolated(unsafe) var stopRequested = false
                                     ms: Double(DispatchTime.now().uptimeNanoseconds - t) / 1e6)
                             }
                             let out = jsonLine(response)
-                            _ = out.withUnsafeBytes { send(client, $0.baseAddress, out.count, 0) }
+                            try out.withUnsafeBytes { bytes in
+                                var offset = 0
+                                while offset < bytes.count {
+                                    let sent = send(client, bytes.baseAddress!.advanced(by: offset), bytes.count - offset, 0)
+                                    if sent < 0 && errno == EINTR { continue }
+                                    guard sent > 0 else { throw fail("Client disconnected") }
+                                    offset += sent
+                                }
+                            }
                             if method == "kill" { engine.kill() }
                             if engine.killed { shouldClose = true }
                         }
