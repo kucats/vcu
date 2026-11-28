@@ -22,7 +22,11 @@ public func makeUnixSocketAddress(_ path: String) throws -> (sockaddr_un, sockle
     withUnsafeMutableBytes(of: &address.sun_path) { destination in
         _ = destination.copyBytes(from: pathBuffer.map { UInt8(bitPattern: $0) })
     }
-    let length = socklen_t(MemoryLayout<sa_family_t>.size + copied)
+    // Darwin's sockaddr_un starts with sun_len and sun_family (one byte each): the path begins at that offset.
+    // Counting only sa_family_t cut the last character off the bound path ("vcu.sock" became "vcu.soc").
+    let pathOffset = MemoryLayout<sockaddr_un>.offset(of: \sockaddr_un.sun_path) ?? 2
+    let length = socklen_t(pathOffset + copied + 1)
+    address.sun_len = UInt8(truncatingIfNeeded: Int(length))
     return (address, length)
 }
 

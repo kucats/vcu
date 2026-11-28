@@ -34,7 +34,8 @@ func forward(_ method: String, _ params: Any) -> Any {
     guard let end = result.firstIndex(of: 10),
         let obj = try? JSONSerialization.jsonObject(with: result[..<end]) as? [String: Any]
     else { return ["error": "Invalid vcud response"] }
-    return obj["error"] ?? obj["result"] ?? [:]
+    if let e = obj["error"] { return ["error": e] }
+    return obj["result"] ?? [:]
 }
 let tools: [[String: Any]] = [
     ("status", "Get daemon, permissions, display and session state", [:]),
@@ -91,7 +92,8 @@ let tools: [[String: Any]] = [
         "inputSchema": [
             "type": "object", "properties": properties,
             "required": Array(properties.keys).filter {
-                $0 != "nth" && $0 != "maxNodes" && $0 != "roles"
+                // handle and label are alternatives: pass one of them.
+                !["nth", "maxNodes", "roles", "handle", "label"].contains($0)
             }, "additionalProperties": false,
         ],
     ]
