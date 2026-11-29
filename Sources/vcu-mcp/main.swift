@@ -41,6 +41,7 @@ let tools: [[String: Any]] = [
     ("pressKey", "Post a named key or letter to the app's focused control",
      ["app": "string", "key": "key", "handle": "string", "modifiers": "modifiers", "repeat": "repeat"]),
     ("status", "Get daemon, permissions, display and session state", [:]),
+    ("dockHome", "Return the Dock from the agent display to the main display when idle and unlocked", [:]),
     ("apps", "List allowed running apps", [:]),
     ("windows", "List windows for an allowed app", ["app": "string"]),
     (

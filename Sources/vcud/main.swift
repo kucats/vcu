@@ -63,6 +63,9 @@ final class Engine {
     var handles: [String: Handle] = [:]
     var handleOrder: [String] = []
     var virtualReady = false
+    var dockOnMain = true
+    var lastDockAttempt: TimeInterval?
+    var dockAttemptFile: URL { base.appendingPathComponent("dock-home.attempt") }
     init() throws {
         try Foundation.FileManager().createDirectory(
             at: base, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -73,9 +76,13 @@ final class Engine {
         {
             if let a = c["allowedApps"] as? [String] { allowed = Set(a) }
             darkEnabled = c["darkButAwake"] as? Bool ?? true
+            dockOnMain = c["dockOnMain"] as? Bool ?? true
         } else {
-            try? jsonLine(["allowedApps": Array(allowed).sorted(), "darkButAwake": true]).write(
+            try? jsonLine(["allowedApps": Array(allowed).sorted(), "darkButAwake": true, "dockOnMain": true]).write(
                 to: config, options: .atomic)
+        }
+        if let modified = try? dockAttemptFile.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate {
+            lastDockAttempt = ProcessInfo.processInfo.systemUptime - max(0, Date().timeIntervalSince(modified))
         }
         chmod(base.path, 0o700)
     }
@@ -101,10 +108,14 @@ final class Engine {
         let s = String(data: d, encoding: .utf8) ?? ""
         return !s.contains("screenLock is off")
     }
-    func session() -> Obj {
+    func consoleState() -> (onConsole: Bool, locked: Bool) {
         let x = CGSessionCopyCurrentDictionary() as? Obj
         let console = x?[kCGSessionOnConsoleKey as String] as? Bool ?? false
         let locked = x?["CGSSessionScreenIsLocked"] as? Bool ?? false
+        return (console, locked)
+    }
+    func session() -> Obj {
+        let (console, locked) = consoleState()
         return [
             "onConsole": console, "locked": locked, "passwordLockEnabled": lockOn(),
             "syntheticInput": console && !locked,
@@ -129,7 +140,7 @@ final class Engine {
             setBrightness(bid, savedBrightness)
             dark = false
         }
-        if idle > 120, !dark {
+        if idle >= DockHomePolicy.idleThreshold, !dark {
             let v = getBrightness(bid)
             if v > 0.01 { savedBrightness = v }
             setBrightness(bid, 0)
@@ -162,7 +173,93 @@ final class Engine {
     func ensureDisplay() {
         if !virtualReady || VCUDisplayIsOnline() == false {
             virtualReady = VCUDisplayCreate(1920, 1080, nil)
+            if virtualReady { _ = try? dockHome(trigger: "display-created") }
         }
+    }
+
+    func dockDisplay() -> CGDirectDisplayID? {
+        guard let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [Obj]
+        else { return nil }
+        let level = CGWindowLevelForKey(.dockWindow)
+        let bars = windows.compactMap { window -> CGRect? in
+            guard window[kCGWindowOwnerName as String] as? String == "Dock",
+                  window[kCGWindowLayer as String] as? Int32 == level,
+                  let bounds = window[kCGWindowBounds as String] as? NSDictionary else { return nil }
+            return CGRect(dictionaryRepresentation: bounds)
+        }
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return nil }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard CGGetActiveDisplayList(UInt32(ids.count), &ids, &count) == .success else { return nil }
+        let displays = Dictionary(uniqueKeysWithValues: ids.prefix(Int(count)).map { ($0, CGDisplayBounds($0)) })
+        return DockLocation.display(for: bars, on: displays)
+    }
+
+    func dockStatus() -> Obj {
+        guard let id = dockDisplay() else { return ["display": NSNull(), "onMain": NSNull()] }
+        return ["display": id, "onMain": id == CGMainDisplayID()]
+    }
+
+    func dockInputSafe() -> Bool {
+        let console = consoleState()
+        let killFile = base.appendingPathComponent("KILL")
+        return !stopRequested && !killed && !FileManager.default.fileExists(atPath: killFile.path)
+            && DockHomePolicy.permitsInput(idle: hidIdle(), unlockedConsole: console.onConsole && !console.locked)
+    }
+
+    func dockHome(trigger: String) throws -> Obj {
+        guard dockOnMain else { return ["status": "disabled"] }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard DockHomePolicy.canAttempt(now: now, lastAttempt: lastDockAttempt) else {
+            return ["status": "rateLimited"]
+        }
+        guard hidIdle() >= DockHomePolicy.idleThreshold else { return ["status": "active"] }
+        try requirePosting()
+        guard let current = dockDisplay() else { return ["status": "unknown"] }
+        let main = CGMainDisplayID()
+        guard current != main else { return ["status": "alreadyHome"] }
+        guard virtualReady, current == VCUDisplayID() else { return ["status": "otherDisplay"] }
+        let bounds = CGDisplayBounds(main)
+        guard !bounds.isEmpty, let original = CGEvent(source: nil)?.location,
+              let source = CGEventSource(stateID: .privateState) else { throw fail("Cursor unavailable") }
+        let edge = CGPoint(x: bounds.midX, y: bounds.maxY - 1)
+        source.localEventsSuppressionInterval = 0
+
+        // Reserve the attempt before the first warp, including across daemon restarts.
+        try Data().write(to: dockAttemptFile, options: .atomic)
+        let start = ProcessInfo.processInfo.systemUptime
+        lastDockAttempt = start
+        var outcome = "interrupted"
+        defer {
+            audit.write(client: "vcud:\(trigger)", method: "dockHome", params: [:], result: outcome,
+                        ms: (ProcessInfo.processInfo.systemUptime - start) * 1000)
+        }
+        guard dockInputSafe() else { return ["status": outcome] }
+        guard CGWarpMouseCursorPosition(edge) == .success else {
+            outcome = "warpFailed"
+            throw fail("Cursor warp failed")
+        }
+        for _ in 0..<6 {
+            guard dockInputSafe(), CGMainDisplayID() == main, CGDisplayBounds(main) == bounds else {
+                return ["status": outcome]
+            }
+            guard let event = CGEvent(mouseEventSource: source, mouseType: .mouseMoved,
+                                      mouseCursorPosition: edge, mouseButton: .left) else { break }
+            event.setIntegerValueField(.mouseEventDeltaY, value: 4)
+            event.post(tap: .cgSessionEventTap)
+            usleep(100_000)
+        }
+        outcome = dockDisplay() == main ? "moved" : "unconfirmed"
+        // New physical input or a lock takes precedence over restoring a stale position.
+        guard dockInputSafe() else {
+            outcome = "interrupted"
+            return ["status": outcome]
+        }
+        guard CGWarpMouseCursorPosition(original) == .success else {
+            outcome = "restoreFailed"
+            throw fail("Cursor restore failed")
+        }
+        return ["status": outcome]
     }
     @MainActor func app(_ id: String) throws -> NSRunningApplication {
         guard allowed.contains(id) else { throw fail("App is not on the allowedApps list") }
@@ -325,6 +422,7 @@ final class Engine {
             return [
                 "supportsPressKey": true, "running": running, "killed": killed, "session": session(), "darkButAwake": darkEnabled,
                 "agentDisplay": virtualReady ? Int(VCUDisplayID()) : 0,
+                "dock": dockStatus(),
                 "allowedApps": Array(allowed).sorted(),
                 "permissions": [
                     "accessibility": AXIsProcessTrusted(),
@@ -332,6 +430,8 @@ final class Engine {
                     "postEvents": CGPreflightPostEventAccess(),
                 ],
             ]
+        case "dockHome":
+            return try dockHome(trigger: "manual")
         case "apps":
             return NSWorkspace.shared.runningApplications.compactMap { a -> Obj? in
                 guard let id = a.bundleIdentifier, allowed.contains(id) else { return nil }
@@ -546,7 +646,8 @@ final class Engine {
         return attr(e, kAXValueAttribute) as? String
     }
     func requirePosting() throws {
-        guard session()["syntheticInput"] as? Bool == true, CGPreflightPostEventAccess() else {
+        let console = consoleState()
+        guard console.onConsole, !console.locked, CGPreflightPostEventAccess() else {
             throw fail("Synthetic input requires unlocked console and Post Events permission")
         }
     }
@@ -690,14 +791,18 @@ nonisolated(unsafe) var stopRequested = false
                 throw fail("Cannot bind/listen on socket: \(String(cString:strerror(errno)))")
             }
             chmod(socketPath, 0o600)
-            engine.ensureDisplay()
             var nextPower = Date()
+            var nextDockCheck = Date()
             while !stopRequested {
                 if Date() >= nextPower {
                     engine.checkKill()
                     if !engine.killed {
                         engine.displayPower()
                         engine.ensureDisplay()
+                        if Date() >= nextDockCheck {
+                            _ = try? engine.dockHome(trigger: "idle")
+                            nextDockCheck = Date().addingTimeInterval(5)
+                        }
                     }
                     nextPower = Date().addingTimeInterval(0.5)
                 }

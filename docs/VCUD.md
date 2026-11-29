@@ -6,7 +6,7 @@
 ./scripts/install-vcud.sh
 ```
 
-The socket is `~/Library/Application Support/vcu/vcu.sock`, with a private parent directory and socket mode 0600. `config.json` supports `allowedApps` (bundle identifiers) and `darkButAwake` (defaults true). The default allow-list is Antigravity, Chrome, and System Settings. `KILL` or the `kill` MCP tool disables subsequent actions, releases the sleep assertion, restores saved brightness, and drops the virtual display. Remove `KILL` and restart the LaunchAgent to recover.
+The socket is `~/Library/Application Support/vcu/vcu.sock`, with a private parent directory and socket mode 0600. `config.json` supports `allowedApps` (bundle identifiers), `darkButAwake` and `dockOnMain`. Both booleans default to true, including when omitted from an existing config. The default allow-list is Antigravity, Chrome, and System Settings. `KILL` or the `kill` MCP tool disables subsequent actions, releases the sleep assertion, restores saved brightness, and drops the virtual display. Remove `KILL` and restart the LaunchAgent to recover.
 
 ## MCP setup
 
@@ -38,9 +38,19 @@ Replace `YOU` with the account's home directory name.
 
 The daemon checks the connecting Unix peer UID and the app bundle ID against the allow-list. Semantic AX operations can run without synthetic keys; posted text and key events require an active unlocked console session. `typeText` and `clearText` re-resolve the ephemeral locator and read back the resulting value. The append-only `audit.jsonl` records method, target/locator metadata, outcome and duration; entered values are omitted and only their character length is recorded. Secure text fields are not read by the AX walker.
 
-The daemon maintains one `CGVirtualDisplay` at 1920×1080 using the Objective-C interface copied exactly in shape from `tools/vdisplay.m`; this interface is private and OS updates may break it. Phase 1 AX locators are intentionally ephemeral. Refresh with `find` after UI changes; a stale handle errors. Antigravity's AX rich editor may ignore `AXValue`, and key delivery remains tied to the app process's focused control. Synthetic input is process-scoped, not window-scoped. Captures require Screen Recording permission and an awake framebuffer.
+The daemon maintains one `CGVirtualDisplay` at 1920×1080 using the Objective-C interface copied exactly in shape from `tools/vdisplay.m`; this interface is private and OS updates may break it. Phase 1 AX locators are intentionally ephemeral. Refresh with `find` after UI changes; a stale handle errors. Antigravity's AX rich editor may ignore `AXValue`, and key delivery remains tied to the app process's focused control. App-directed key and text events go to the target process. Captures require Screen Recording permission and an awake framebuffer.
 
 Dark-but-awake mode defaults on to match the measured configuration: it asserts `PreventUserIdleDisplaySleep`, dims the built-in panel after 120 seconds of HID idle, restores brightness on input, and stops asserting when password screen lock is enabled. The brightness symbols are the ones used by the existing `vcu-dark` experiment. If screen lock is enabled, the daemon refuses to keep the session awake; `wakeForAction` refuses to cross that lock. The display may visibly light during awake work. Keep `KILL` available for immediate action shutdown.
+
+## Dock on the main display
+
+`status.dock` reports the display ID and whether it is the current main display, for example `{"display":7,"onMain":true}`. Both fields are `null` when vcud cannot locate a unique on-screen Dock bar. This can happen when the Dock is hidden. Detection ignores full-screen Dock backstop windows and works with `dockOnMain` disabled.
+
+With `dockOnMain` enabled, vcud checks at startup, after creating the agent display, and periodically while idle. The socket and MCP method `dockHome {}` requests the same check. Every trigger requires 120 seconds of HID idle, an unlocked console session, Post Events permission, and a Dock bar located on the agent display. These checks also apply when dark-but-awake mode is off.
+
+To summon a bottom Dock, vcud briefly moves the pointer to the bottom centre of the main display and posts downward mouse movement to the session for about 0.6 seconds. It checks the Dock location again before restoring the pointer. If the user resumes input or the session locks, vcud stops moving the pointer. Each attempt is audited and starts a five-minute cooldown shared by all triggers, including across daemon restarts.
+
+`dockHome` returns a `status` string. `moved` means the Dock was observed on the main display after the gesture. `unconfirmed` means the gesture finished without that observation. `interrupted` means a safety check stopped the operation. A skipped request reports `disabled`, `active`, `rateLimited`, `unknown`, `alreadyHome` or `otherDisplay`. Input permission and cursor failures return RPC errors.
 
 No multi-agent scheduler, AX observer shadow tree, structured adapters, or guarantee of unattended operation is included in Phase 1. Grant Accessibility, Screen Recording, and Post Events to the signed `vcud` launch agent as needed; MCP clients do not need those grants.
 
