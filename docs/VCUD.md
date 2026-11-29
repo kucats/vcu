@@ -44,7 +44,9 @@ Dark-but-awake mode defaults on to match the measured configuration: it asserts 
 
 ## Dock on the main display
 
-`status.dock` reports the display ID and whether it is the current main display, for example `{"display":7,"onMain":true}`. Both fields are `null` when vcud cannot locate a unique on-screen Dock bar. This can happen when the Dock is hidden. Detection ignores full-screen Dock backstop windows and works with `dockOnMain` disabled.
+`status.dock` reports the display ID and whether it is the current main display, for example `{"display":7,"onMain":true}`. vcud uses Accessibility to read the Dock bar’s `AXList` position and size, then maps that frame to a display with `CGGetDisplaysWithRect`. An auto-hidden Dock reports its display while the bar is visible. An empty or fully offscreen frame returns `{"display":null,"onMain":null,"reason":"autohide"}`.
+
+If the Accessibility lookup or display query fails, vcud checks the on-screen window list for a bar-sized Dock window. macOS 26 can expose only full-display Dock windows, which the fallback ignores. If the display is otherwise unknown or ambiguous, both fields are `null` and `reason` is omitted. Detection also works with `dockOnMain` disabled.
 
 With `dockOnMain` enabled, vcud checks at startup, after creating the agent display, and periodically while idle. The socket and MCP method `dockHome {}` requests the same check. Every trigger requires 120 seconds of HID idle, an unlocked console session, Post Events permission, and a Dock bar located on the agent display. These checks also apply when dark-but-awake mode is off.
 

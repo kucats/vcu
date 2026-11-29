@@ -1,7 +1,23 @@
 import CoreGraphics
 import Foundation
 
-public enum DockLocation {
+public enum DockLocation: Equatable {
+    case visible(CGDirectDisplayID)
+    case autohide
+    case unknown
+
+    /// AX already identifies the bar. Only its visible intersection with a display matters.
+    public static func location(of frame: CGRect, on displays: [CGDirectDisplayID: CGRect]) -> DockLocation {
+        guard !frame.isEmpty else { return .autohide }
+        guard !frame.isInfinite else { return .unknown }
+        var display: CGDirectDisplayID?
+        for (id, bounds) in displays where !bounds.intersection(frame).isEmpty {
+            guard display == nil else { return .unknown }
+            display = id
+        }
+        return display.map { .visible($0) } ?? .autohide
+    }
+
     /// Windows have already been filtered to on-screen Dock-owned windows at the Dock level.
     public static func display(for windows: [CGRect], on displays: [CGDirectDisplayID: CGRect])
         -> CGDirectDisplayID?

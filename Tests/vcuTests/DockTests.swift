@@ -6,6 +6,27 @@ final class DockTests: XCTestCase {
     let agent = CGRect(x: -1920, y: -200, width: 1920, height: 1080)
     var displays: [CGDirectDisplayID: CGRect] { [7: main, 42: agent] }
 
+    func testAXListMapsToDisplayInGlobalCoordinates() {
+        let builtIn = CGRect(x: 0, y: 0, width: 1512, height: 982)
+        let external = CGRect(x: 1512, y: 0, width: 1920, height: 1080)
+        let screens: [CGDirectDisplayID: CGRect] = [7: builtIn, 42: external]
+        let bottom = CGRect(x: 300, y: 922, width: 912, height: 60)
+        let side = CGRect(x: 1512, y: 200, width: 64, height: 600)
+        XCTAssertEqual(DockLocation.location(of: bottom, on: screens), .visible(7))
+        XCTAssertEqual(DockLocation.location(of: side, on: screens), .visible(42))
+
+        let partlyShown = CGRect(x: -1500, y: 870, width: 900, height: 60)
+        XCTAssertEqual(DockLocation.location(of: partlyShown, on: displays), .visible(42))
+    }
+
+    func testAXListAutohideAndAmbiguity() {
+        XCTAssertEqual(DockLocation.location(of: .zero, on: displays), .autohide)
+        let hidden = CGRect(x: 200, y: main.maxY, width: 900, height: 60)
+        XCTAssertEqual(DockLocation.location(of: hidden, on: displays), .autohide)
+        let spanning = CGRect(x: -100, y: 800, width: 200, height: 60)
+        XCTAssertEqual(DockLocation.location(of: spanning, on: displays), .unknown)
+    }
+
     func testBarWinsOverBackstopsInEitherOrder() {
         let bottom = CGRect(x: -1500, y: 812, width: 1000, height: 68)
         XCTAssertEqual(DockLocation.display(for: [main, agent, bottom], on: displays), 42)

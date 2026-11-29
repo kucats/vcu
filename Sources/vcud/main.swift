@@ -177,7 +177,41 @@ final class Engine {
         }
     }
 
-    func dockDisplay() -> CGDirectDisplayID? {
+    func dockListFrame() -> CGRect? {
+        guard let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first
+        else { return nil }
+        let app = AXUIElementCreateApplication(dock.processIdentifier)
+        AXUIElementSetMessagingTimeout(app, 1)
+        guard let children = attr(app, kAXChildrenAttribute) as? [AXUIElement],
+              let list = children.first(where: { attr($0, kAXRoleAttribute) as? String == kAXListRole })
+        else { return nil }
+        let geometry = attributes(list, [kAXPositionAttribute, kAXSizeAttribute])
+        var position = CGPoint.zero
+        var size = CGSize.zero
+        guard let p = geometry[kAXPositionAttribute], CFGetTypeID(p as CFTypeRef) == AXValueGetTypeID(),
+              let s = geometry[kAXSizeAttribute], CFGetTypeID(s as CFTypeRef) == AXValueGetTypeID(),
+              AXValueGetValue(p as! AXValue, .cgPoint, &position),
+              AXValueGetValue(s as! AXValue, .cgSize, &size) else { return nil }
+        return CGRect(origin: position, size: size)
+    }
+
+    func dockLocation() -> DockLocation {
+        if let frame = dockListFrame() {
+            if frame.isEmpty { return .autohide }
+            var count: UInt32 = 0
+            if CGGetDisplaysWithRect(frame, 0, nil, &count) == .success {
+                if count == 0 { return .autohide }
+                var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+                if CGGetDisplaysWithRect(frame, UInt32(ids.count), &ids, &count) == .success {
+                    let displays = Dictionary(uniqueKeysWithValues: ids.prefix(Int(count)).map { ($0, CGDisplayBounds($0)) })
+                    return DockLocation.location(of: frame, on: displays)
+                }
+            }
+        }
+        return dockWindowDisplay().map { .visible($0) } ?? .unknown
+    }
+
+    func dockWindowDisplay() -> CGDirectDisplayID? {
         guard let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [Obj]
         else { return nil }
         let level = CGWindowLevelForKey(.dockWindow)
@@ -196,8 +230,11 @@ final class Engine {
     }
 
     func dockStatus() -> Obj {
-        guard let id = dockDisplay() else { return ["display": NSNull(), "onMain": NSNull()] }
-        return ["display": id, "onMain": id == CGMainDisplayID()]
+        switch dockLocation() {
+        case .visible(let id): return ["display": id, "onMain": id == CGMainDisplayID()]
+        case .autohide: return ["display": NSNull(), "onMain": NSNull(), "reason": "autohide"]
+        case .unknown: return ["display": NSNull(), "onMain": NSNull()]
+        }
     }
 
     func dockInputSafe() -> Bool {
@@ -215,7 +252,7 @@ final class Engine {
         }
         guard hidIdle() >= DockHomePolicy.idleThreshold else { return ["status": "active"] }
         try requirePosting()
-        guard let current = dockDisplay() else { return ["status": "unknown"] }
+        guard case .visible(let current) = dockLocation() else { return ["status": "unknown"] }
         let main = CGMainDisplayID()
         guard current != main else { return ["status": "alreadyHome"] }
         guard virtualReady, current == VCUDisplayID() else { return ["status": "otherDisplay"] }
@@ -249,7 +286,7 @@ final class Engine {
             event.post(tap: .cgSessionEventTap)
             usleep(100_000)
         }
-        outcome = dockDisplay() == main ? "moved" : "unconfirmed"
+        outcome = dockLocation() == .visible(main) ? "moved" : "unconfirmed"
         // New physical input or a lock takes precedence over restoring a stale position.
         guard dockInputSafe() else {
             outcome = "interrupted"
