@@ -298,11 +298,28 @@ final class Engine {
         }
         return ["status": outcome]
     }
+    /// `panel:<bundle id>` names the out-of-process open/save panel service of an allowed host app.
+    /// Since macOS 14 a host's NSSavePanel runs in its own XPC process, one per host
+    /// ("Open and Save Panel Service (Google Chrome)"); keys posted to the host's pid never reach it.
+    static let panelServiceID = "com.apple.appkit.xpc.openAndSavePanelService"
     @MainActor func app(_ id: String) throws -> NSRunningApplication {
+        if id.hasPrefix("panel:") {
+            let host = try app(String(id.dropFirst("panel:".count)))
+            return try panelService(for: host)
+        }
         guard allowed.contains(id) else { throw fail("App is not on the allowedApps list") }
         guard let a = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == id })
         else { throw fail("App is not running") }
         return a
+    }
+    @MainActor func panelService(for host: NSRunningApplication) throws -> NSRunningApplication {
+        let suffix = "(\(host.localizedName ?? ""))"
+        let services = NSWorkspace.shared.runningApplications.filter {
+            $0.bundleIdentifier == Self.panelServiceID && ($0.localizedName ?? "").hasSuffix(suffix)
+        }
+        guard let newest = services.max(by: { ($0.launchDate ?? .distantPast) < ($1.launchDate ?? .distantPast) })
+        else { throw fail("No open/save panel is open for \(host.localizedName ?? "the app")") }
+        return newest
     }
     func root(_ pid: pid_t) -> AXUIElement {
         let e = AXUIElementCreateApplication(pid)
@@ -532,6 +549,8 @@ final class Engine {
                 try postKey(code, flags, pid: a.processIdentifier)
             }
             return ["status": "posted"]
+        case "saveDialog":
+            return try await saveDialog(p)
         case "press", "focus", "setValue", "readValue", "clearText", "typeText":
             return try await action(method, p)
         case "moveToAgentDisplay", "moveBack":
@@ -584,6 +603,113 @@ final class Engine {
             return ["status": c == kIOReturnSuccess ? "ok" : "error", "seconds": sec]
         default: throw fail("Unknown method")
         }
+    }
+    /// Answer the host app's open Save panel: go to `directory`, name the file `filename`, press Save.
+    /// The panel UI is read and set through the host's AX tree (the service mirrors it there);
+    /// the one keystroke (Cmd-Shift-G, then Return in Go to Folder) goes to the panel service's pid.
+    /// Params: app, directory (absolute, must exist unless createDirectory), filename,
+    /// overwrite (default false), waitForFile seconds (default 0 = do not wait; downloads finish later).
+    @MainActor func saveDialog(_ p: Obj) async throws -> Any {
+        let hostID = try required(p, "app")
+        let host = try app(hostID)
+        let directory = (try required(p, "directory") as NSString).expandingTildeInPath
+        let filename = try required(p, "filename")
+        let overwrite = p["overwrite"] as? Bool ?? false
+        guard directory.hasPrefix("/") else { throw fail("directory must be absolute") }
+        guard !filename.isEmpty, !filename.contains("/"), filename != ".", filename != ".." else {
+            throw fail("filename must be a plain name") }
+        var isDir: ObjCBool = false
+        if !FileManager.default.fileExists(atPath: directory, isDirectory: &isDir) {
+            guard p["createDirectory"] as? Bool == true else { throw fail("directory does not exist") }
+            try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+        } else if !isDir.boolValue { throw fail("directory is a file") }
+        let target = (directory as NSString).appendingPathComponent(filename)
+        if FileManager.default.fileExists(atPath: target) && !overwrite { throw fail("file exists; pass overwrite") }
+        let service = try panelService(for: host)
+        let pid = host.processIdentifier
+        let mtime = { (try? FileManager.default.attributesOfItem(atPath: target)[.modificationDate] as? Date) ?? nil }
+        let before = mtime()
+
+        // Walk only the panel sheet: a full Chrome tree (web content) is thousands of nodes.
+        guard let sheet = walk(pid, limit: 3000, maxDepth: 4).first(where: { $0.details["identifier"] as? String == "save-panel" })?.e
+        else { throw fail("No Save panel is open in \(host.localizedName ?? hostID)") }
+        func node(_ test: (Node) -> Bool, timeout: Double = 0) async -> AXUIElement? {
+            let until = Date().addingTimeInterval(timeout)
+            repeat {
+                if let n = walk(pid, under: sheet, limit: 1500).first(where: test) { return n.e }
+                try? await Task.sleep(for: .milliseconds(150))
+            } while Date() < until
+            return nil
+        }
+        func id(_ name: String) -> (Node) -> Bool { { $0.details["identifier"] as? String == name } }
+        func setChecked(_ e: AXUIElement, _ s: String) throws {
+            let c = AXUIElementSetAttributeValue(e, kAXValueAttribute as CFString, s as CFString)
+            guard c == .success, attr(e, kAXValueAttribute) as? String == s else { throw fail("Could not set \(s)") }
+        }
+
+        guard let name = await node(id("saveAsNameTextField"), timeout: 2) else {
+            throw fail("No Save panel is open in \(host.localizedName ?? hostID)") }
+        // A Replace confirmation left over from an earlier attempt blocks Go to Folder: cancel it first.
+        if let stale = await node({ $0.role == "AXButton" && ["Cancel", "キャンセル"].contains($0.label)
+            && ($0.details["identifier"] as? String ?? "").hasPrefix("action-button") }) {
+            _ = AXUIElementPerformAction(stale, kAXPressAction as CFString)
+            try? await Task.sleep(for: .milliseconds(500))
+        }
+        // Go to Folder: Cmd-Shift-G to the service (the host would treat it as Find Previous).
+        try focusElement(name)
+        try postKey(CGKeyCode(KeyName.code("g")!), [.maskCommand, .maskShift], pid: service.processIdentifier)
+        guard let path = await node(id("PathTextField"), timeout: 3) else { throw fail("Go to Folder did not open") }
+        try setChecked(path, directory.hasSuffix("/") ? directory : directory + "/")
+        try postKey(CGKeyCode(KeyName.code("return")!), [], pid: service.processIdentifier)
+        guard await waitGone(pid, "GoToWindow", 3, under: sheet) else { throw fail("Go to Folder did not close") }
+        // The Where popup shows the folder's display name; check it before saving.
+        let wantName = FileManager.default.displayName(atPath: directory)
+        if let popup = await node(id("where popup"), timeout: 1) {
+            let shown = attr(popup, kAXValueAttribute) as? String ?? ""
+            guard shown == wantName || shown == (directory as NSString).lastPathComponent else {
+                throw fail("Panel is in \"\(shown)\", not \(directory)") }
+        }
+        guard let nameField = await node(id("saveAsNameTextField")) else { throw fail("Save panel closed early") }
+        try setChecked(nameField, filename)
+        guard let ok = await node(id("OKButton")) else { throw fail("Save button not found") }
+        // AXPress reports cannotComplete when the press opens the modal Replace sheet; judge by the result instead.
+        let pressCode = AXUIElementPerformAction(ok, kAXPressAction as CFString)
+        // An existing file brings up a Replace confirmation.
+        if let replace = await node({ $0.role == "AXButton" && ["Replace", "置き換える", "置き換え"].contains($0.label) }, timeout: 1) {
+            guard overwrite else {
+                if let cancel = await node({ $0.role == "AXButton" && ["Cancel", "キャンセル"].contains($0.label)
+                    && ($0.details["identifier"] as? String ?? "").hasPrefix("action-button") }) {
+                    _ = AXUIElementPerformAction(cancel, kAXPressAction as CFString)
+                }
+                throw fail("file exists; pass overwrite")
+            }
+            _ = AXUIElementPerformAction(replace, kAXPressAction as CFString)
+        }
+        guard await waitGone(pid, "saveAsNameTextField", 5, under: sheet) else {
+            throw fail("Save panel did not close (AXPress \(pressCode.rawValue))") }
+        var result: Obj = ["status": "saved", "path": target]
+        let wait = Double(p["waitForFile"] as? Int ?? 0)
+        if wait > 0 {
+            let until = Date().addingTimeInterval(min(wait, 600))
+            // A replaced file counts only once its modification time moves (Chrome renames .crdownload at the end).
+            while Date() < until, mtime().map({ m in before.map { m <= $0 } ?? false }) ?? true {
+                try? await Task.sleep(for: .milliseconds(250))
+            }
+            let size = (try? FileManager.default.attributesOfItem(atPath: target)[.size] as? Int) ?? nil
+            result["exists"] = size != nil && mtime().map({ m in before.map { m > $0 } ?? true }) == true
+            result["bytes"] = size ?? 0
+        }
+        return result
+    }
+    @MainActor func waitGone(_ pid: pid_t, _ identifier: String, _ timeout: Double, under: AXUIElement) async -> Bool {
+        let until = Date().addingTimeInterval(timeout)
+        repeat {
+            // A closed sheet stops answering (role nil) or no longer holds the element.
+            if attr(under, kAXRoleAttribute) == nil { return true }
+            if !walk(pid, under: under, limit: 1500).contains(where: { $0.details["identifier"] as? String == identifier }) { return true }
+            try? await Task.sleep(for: .milliseconds(150))
+        } while Date() < until
+        return false
     }
     func required(_ p: Obj, _ k: String) throws -> String {
         guard let s = p[k] as? String else { throw fail("Missing string parameter \(k)") }

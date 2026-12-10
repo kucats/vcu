@@ -81,6 +81,12 @@ let tools: [[String: Any]] = [
     ("captureWindow", "Capture app window to PNG", ["app": "string", "windowTitle": "string"]),
     ("captureAgentDisplay", "Capture the agent display to PNG", [:]),
     (
+        "saveDialog",
+        "Answer the app's open Save panel (e.g. a Chrome download): go to an absolute directory, set the file name, press Save. app may also be panel:<bundle id> in other tools to reach the panel service.",
+        ["app": "string", "directory": "string", "filename": "string", "overwrite": "boolean",
+         "createDirectory": "boolean", "waitForFile": "integer"]
+    ),
+    (
         "wakeForAction", "Temporarily wake display when asleep; refuses password lock",
         ["seconds": "integer"]
     ), ("kill", "Stop actions and release power/display resources", [:]),
@@ -99,7 +105,8 @@ let tools: [[String: Any]] = [
         }
     }
     var optional: Set<String> = ["nth", "maxNodes", "roles", "label", "identifier", "domClass",
-                                 "maxDepth", "under", "modifiers", "repeat", "ifValue"]
+                                 "maxDepth", "under", "modifiers", "repeat", "ifValue",
+                                 "overwrite", "createDirectory", "waitForFile"]
     if name == "pressKey" { optional.insert("handle") }
     return [
         "name": name, "description": description,
