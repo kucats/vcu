@@ -67,4 +67,41 @@ final class SavePanelTests: XCTestCase {
         // The final name of a native choice is unknown without the label's extension: refuse rather than guess.
         XCTAssertNil(ExtensionAlert.choose(.native, filename: "x.png", buttons: bare))
     }
+
+    // ISO BMFF ftyp box: size, "ftyp", major brand, minor version, compatible brands.
+    func ftyp(_ major: String, _ compatible: [String]) -> Data {
+        var body: [UInt8] = Array("ftyp".utf8)
+        body += Array(major.utf8)
+        body += [0, 0, 0, 0]
+        for c in compatible { body += Array(c.utf8) }
+        let size = UInt8(4 + body.count)
+        var out: [UInt8] = [0, 0, 0, size]
+        out += body
+        out += [0, 0, 0, 8]
+        return Data(out)
+    }
+
+    func testGenericHeifBrandIsResolvedByCompatibleBrands() {
+        XCTAssertEqual(FileFormat.sniff(ftyp("mif1", ["mif1", "miaf", "avif"])), "avif")
+        XCTAssertEqual(FileFormat.sniff(ftyp("msf1", ["msf1", "avis"])), "avif")
+        XCTAssertEqual(FileFormat.sniff(ftyp("mif1", ["mif1", "heic"])), "heic")
+        XCTAssertEqual(FileFormat.sniff(ftyp("mif1", [])), "heic")
+        // A compatible brand past the box's end belongs to the next box.
+        var d = ftyp("mif1", ["mif1"]); d.append(contentsOf: Array("avif".utf8))
+        XCTAssertEqual(FileFormat.sniff(d), "heic")
+    }
+
+    func testSheetCancelNeverGuessesByPosition() {
+        let replace = [ExtensionAlert.Button(identifier: "", label: "Abbrechen"), ExtensionAlert.Button(identifier: "", label: "Ersetzen")]
+        XCTAssertNil(SheetCancel.choose(sheetIdentifier: nil, buttons: replace))
+        let ja = [ExtensionAlert.Button(identifier: "", label: "キャンセル"), ExtensionAlert.Button(identifier: "", label: "置き換える")]
+        XCTAssertEqual(SheetCancel.choose(sheetIdentifier: nil, buttons: ja)?.label, "キャンセル")
+        let de = [
+            ExtensionAlert.Button(identifier: "action-button-1", label: "„.png“ verwenden"),
+            ExtensionAlert.Button(identifier: "action-button-2", label: "„.jpg“ verwenden"),
+            ExtensionAlert.Button(identifier: "action-button-3", label: "Abbrechen"),
+        ]
+        XCTAssertEqual(SheetCancel.choose(sheetIdentifier: ExtensionAlert.identifier, buttons: de)?.identifier, "action-button-3")
+        XCTAssertNil(SheetCancel.choose(sheetIdentifier: "other", buttons: de))
+    }
 }

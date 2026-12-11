@@ -623,30 +623,55 @@ final class Engine {
         do {
             return try await saveDialog(p, host: host, sheet: sheet)
         } catch {
-            let cancelled = await cancelPanel(pid, sheet: sheet)
+            // A failure after Save (waiting for the file, convert) finds the panel gone: the file may be on disk.
+            if panelGone(pid, sheet: sheet) { throw fail("\(error.localizedDescription); Save panel already closed") }
+            let cancelled = await cancelPanel(pid, sheet: sheet, service: try? panelService(for: host))
             throw fail("\(error.localizedDescription); Save panel \(cancelled ? "cancelled" : "could NOT be cancelled")")
         }
     }
+    @MainActor func panelGone(_ pid: pid_t, sheet: AXUIElement) -> Bool {
+        attr(sheet, kAXRoleAttribute) == nil
+            || !walk(pid, under: sheet, limit: 1500).contains { $0.details["identifier"] as? String == "saveAsNameTextField" }
+    }
+    /// Cancels a confirmation sheet inside the Save panel: its AXCancelButton, else a button labelled Cancel (or the
+    /// extension sheet's Cancel identifier), else Escape to the panel service. Never a button picked by position.
+    @MainActor func cancelAlert(_ pid: pid_t, _ alert: Node, service: NSRunningApplication?) {
+        if let c = attr(alert.e, kAXCancelButtonAttribute), CFGetTypeID(c as CFTypeRef) == AXUIElementGetTypeID() {
+            _ = AXUIElementPerformAction(c as! AXUIElement, kAXPressAction as CFString)
+            return
+        }
+        let buttons = walk(pid, under: alert.e, limit: 50).filter { $0.role == "AXButton" }
+        let options = buttons.map { ExtensionAlert.Button(identifier: $0.details["identifier"] as? String ?? "", label: $0.label) }
+        if let pick = SheetCancel.choose(sheetIdentifier: alert.details["identifier"] as? String, buttons: options),
+           let button = buttons.first(where: { ($0.details["identifier"] as? String ?? "") == pick.identifier && $0.label == pick.label }) {
+            _ = AXUIElementPerformAction(button.e, kAXPressAction as CFString)
+        } else if let service {
+            try? postKey(CGKeyCode(KeyName.code("escape")!), [], pid: service.processIdentifier)
+        }
+    }
     /// Dismisses any confirmation sheet inside the Save panel, then presses the panel's Cancel. True when it is gone.
-    @MainActor func cancelPanel(_ pid: pid_t, sheet: AXUIElement) async -> Bool {
-        for _ in 0..<3 {
+    /// Time-bounded: a dismissed sheet keeps answering while it slides away, so it may be seen (and cancelled) more than once.
+    @MainActor func cancelPanel(_ pid: pid_t, sheet: AXUIElement, service: NSRunningApplication?) async -> Bool {
+        let until = Date().addingTimeInterval(6)
+        while Date() < until {
             if attr(sheet, kAXRoleAttribute) == nil { return true }
             let nodes = walk(pid, under: sheet, limit: 1500)
+            if !nodes.contains(where: { $0.details["identifier"] as? String == "saveAsNameTextField" }) { return true }
             if let alert = nodes.first(where: { $0.role == "AXSheet" }) {
-                let buttons = walk(pid, under: alert.e, limit: 50).filter { $0.role == "AXButton" }
-                if let cancel = buttons.first(where: { Self.cancelLabels.contains($0.label) }) ?? buttons.last {
-                    _ = AXUIElementPerformAction(cancel.e, kAXPressAction as CFString)
-                }
+                cancelAlert(pid, alert, service: service)
                 try? await Task.sleep(for: .milliseconds(400))
                 continue
             }
-            guard let cancel = nodes.first(where: { $0.details["identifier"] as? String == "CancelButton" }) else { return true }
-            _ = AXUIElementPerformAction(cancel.e, kAXPressAction as CFString)
+            let cancel = (attr(sheet, kAXCancelButtonAttribute)).flatMap { c -> AXUIElement? in
+                CFGetTypeID(c as CFTypeRef) == AXUIElementGetTypeID() ? (c as! AXUIElement) : nil
+            } ?? nodes.first(where: { $0.details["identifier"] as? String == "CancelButton" })?.e
+            // The panel still shows its name field: without its Cancel button it is not cancelled.
+            guard let cancel else { try? await Task.sleep(for: .milliseconds(300)); continue }
+            _ = AXUIElementPerformAction(cancel, kAXPressAction as CFString)
             if await waitGone(pid, "saveAsNameTextField", 3, under: sheet) { return true }
         }
-        return attr(sheet, kAXRoleAttribute) == nil
+        return panelGone(pid, sheet: sheet)
     }
-    static let cancelLabels: Set<String> = ["Cancel", "キャンセル"]
     static let replaceLabels: Set<String> = ["Replace", "置き換える", "置き換え"]
     @MainActor func saveDialog(_ p: Obj, host: NSRunningApplication, sheet: AXUIElement) async throws -> Any {
         let hostID = try required(p, "app")
@@ -699,11 +724,8 @@ final class Engine {
             throw fail("No Save panel is open in \(host.localizedName ?? hostID)") }
         // A confirmation sheet (Replace, extension) left over from an earlier attempt blocks Go to Folder: cancel it first.
         if let stale = walk(pid, under: sheet, limit: 1500).first(where: { $0.role == "AXSheet" }) {
-            let buttons = walk(pid, under: stale.e, limit: 50).filter { $0.role == "AXButton" }
-            if let cancel = buttons.first(where: { Self.cancelLabels.contains($0.label) }) ?? buttons.last {
-                _ = AXUIElementPerformAction(cancel.e, kAXPressAction as CFString)
-                try? await Task.sleep(for: .milliseconds(500))
-            }
+            cancelAlert(pid, stale, service: service)
+            try? await Task.sleep(for: .milliseconds(500))
         }
         // Go to Folder: Cmd-Shift-G to the service (the host would treat it as Find Previous).
         try focusElement(name)
@@ -724,6 +746,18 @@ final class Engine {
         guard let ok = await node(id("OKButton")) else { throw fail("Save button not found") }
         var finalName = filename
         var before = stamp(path(filename))
+        // A name without an extension gets the panel's standard one appended without a sheet ("report" → "report.jpg"):
+        // remember the stamps of the candidates so the saved one can be found afterwards.
+        let bareName = FileFormat.pathExtension(filename).isEmpty
+        func candidates() -> [String: [AnyHashable]] {
+            guard bareName, let items = try? FileManager.default.contentsOfDirectory(atPath: directory) else { return [:] }
+            var r: [String: [AnyHashable]] = [:]
+            for n in items where (n as NSString).deletingPathExtension == filename && !n.hasSuffix(".crdownload") {
+                if let s = stamp(path(n)) { r[n] = s }
+            }
+            return r
+        }
+        let candidatesBefore = candidates()
         // AXPress reports cannotComplete when the press opens a modal sheet; judge by the result instead.
         let pressCode = AXUIElementPerformAction(ok, kAXPressAction as CFString)
         // Answer the sheets Save can raise, in the order the panel shows them: the extension sheet
@@ -774,6 +808,17 @@ final class Engine {
             try? await Task.sleep(for: .milliseconds(150))
         }
         guard closed else { throw fail("Save panel did not close (AXPress \(pressCode.rawValue))") }
+        if bareName && extensionResult == nil && wait > 0 {
+            // Find which of `<filename>`, `<filename>.<ext>` the panel wrote: the first new or changed one.
+            let resolveUntil = Date().addingTimeInterval(min(wait, 600))
+            while Date() < resolveUntil {
+                if let n = candidates().first(where: { candidatesBefore[$0.key] != $0.value })?.key {
+                    if n != finalName { finalName = n; before = candidatesBefore[n] }
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(250))
+            }
+        }
         let target = path(finalName)
         var result: Obj = ["status": "saved", "path": target, "name": finalName, "replaced": replaced,
                            "extensionSheet": extensionResult ?? NSNull()]
@@ -792,7 +837,7 @@ final class Engine {
                 var format = sniff(target)
                 if let convert, !FileFormat.nameMatches(finalName, format: format),
                    FileFormat.nameMatches(finalName, format: convert), format != nil {
-                    try convertImage(target, to: convert)
+                    try await Self.convertImage(target, to: convert)
                     result["convertedFrom"] = format
                     format = sniff(target)
                     result["bytes"] = ((try? FileManager.default.attributesOfItem(atPath: target)[.size] as? Int) ?? nil) ?? 0
@@ -808,24 +853,29 @@ final class Engine {
         }
         return result
     }
-    func sniff(_ path: String) -> String? {
+    func sniff(_ path: String) -> String? { Self.sniff(path) }
+    static func sniff(_ path: String) -> String? {
         guard let h = FileHandle(forReadingAtPath: path) else { return nil }
         defer { try? h.close() }
-        return FileFormat.sniff((try? h.read(upToCount: 16)) ?? Data())
+        return FileFormat.sniff((try? h.read(upToCount: FileFormat.sniffLength)) ?? Data())
     }
     /// Rewrites the image at `path` in `format` with sips (bundled with macOS), through a temp file and an atomic replace.
-    func convertImage(_ path: String, to format: String) throws {
+    /// sips runs off the main actor: a large image takes seconds, and the daemon serves other requests meanwhile.
+    static func convertImage(_ path: String, to format: String) async throws {
         let dir = (path as NSString).deletingLastPathComponent
         let tmp = (dir as NSString).appendingPathComponent(".vcu-convert-\(UUID().uuidString).\(FileFormat.extensions[format]![0])")
         defer { try? FileManager.default.removeItem(atPath: tmp) }
-        let sips = Process()
-        sips.executableURL = URL(fileURLWithPath: "/usr/bin/sips")
-        sips.arguments = ["-s", "format", format, path, "--out", tmp]
-        sips.standardOutput = FileHandle.nullDevice
-        sips.standardError = FileHandle.nullDevice
-        try sips.run()
-        sips.waitUntilExit()
-        guard sips.terminationStatus == 0, sniff(tmp) == format else { throw fail("Could not convert the saved file to \(format)") }
+        let status = try await Task.detached { () throws -> Int32 in
+            let sips = Process()
+            sips.executableURL = URL(fileURLWithPath: "/usr/bin/sips")
+            sips.arguments = ["-s", "format", format, path, "--out", tmp]
+            sips.standardOutput = FileHandle.nullDevice
+            sips.standardError = FileHandle.nullDevice
+            try sips.run()
+            sips.waitUntilExit()
+            return sips.terminationStatus
+        }.value
+        guard status == 0, sniff(tmp) == format else { throw fail("Could not convert the saved file to \(format)") }
         _ = try FileManager.default.replaceItemAt(URL(fileURLWithPath: path), withItemAt: URL(fileURLWithPath: tmp))
     }
     @MainActor func waitGone(_ pid: pid_t, _ identifier: String, _ timeout: Double, under: AXUIElement) async -> Bool {

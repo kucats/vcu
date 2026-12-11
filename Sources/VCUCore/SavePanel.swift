@@ -8,7 +8,10 @@ public enum FileFormat {
         "heic": ["heic", "heif"], "avif": ["avif"], "tiff": ["tif", "tiff"], "bmp": ["bmp"], "pdf": ["pdf"],
     ]
 
-    /// The format of `data` (the first bytes of a file suffice), or nil when it is none of the known ones.
+    /// How many leading bytes `sniff` looks at (the ftyp box of HEIF/AVIF lists its compatible brands there).
+    public static let sniffLength = 64
+
+    /// The format of `data` (the first `sniffLength` bytes of a file suffice), or nil when it is none of the known ones.
     public static func sniff(_ data: Data) -> String? {
         let b = [UInt8](data.prefix(16))
         func starts(_ p: [UInt8], at o: Int = 0) -> Bool { b.count >= o + p.count && Array(b[o..<o + p.count]) == p }
@@ -22,7 +25,16 @@ public enum FileFormat {
         if starts(Array("ftyp".utf8), at: 4), b.count >= 12 {
             let brand = String(decoding: b[8..<12], as: UTF8.self)
             if ["avif", "avis"].contains(brand) { return "avif" }
-            if ["heic", "heix", "heim", "heis", "hevc", "hevx", "mif1", "msf1"].contains(brand) { return "heic" }
+            if ["heic", "heix", "heim", "heis", "hevc", "hevx"].contains(brand) { return "heic" }
+            if ["mif1", "msf1"].contains(brand) {
+                // The generic HEIF brands front both HEIC and AVIF: the compatible brands (after the 4-byte minor
+                // version, up to the ftyp box's end) say which one.
+                let full = [UInt8](data.prefix(sniffLength))
+                let boxEnd = min(full.count, Int(full[0]) << 24 | Int(full[1]) << 16 | Int(full[2]) << 8 | Int(full[3]))
+                let compatible = stride(from: 16, to: boxEnd - 3, by: 4).map { String(decoding: full[$0..<$0 + 4], as: UTF8.self) }
+                if compatible.contains(where: { ["avif", "avis"].contains($0) }) { return "avif" }
+                return "heic"
+            }
         }
         return nil
     }
@@ -100,5 +112,18 @@ public enum ExtensionAlert {
         if FileFormat.pathExtension(filename) == chosenExtension { return filename }
         let base = (filename as NSString).deletingPathExtension
         return chosenExtension.isEmpty ? base : base + "." + chosenExtension
+    }
+}
+
+/// A confirmation sheet inside the Save panel (Replace, extension, or one not known): which button cancels it.
+public enum SheetCancel {
+    public static let labels: Set<String> = ["Cancel", "キャンセル"]
+
+    /// The cancel button among `buttons` by label, or by the extension sheet's identifier (`action-button-3`).
+    /// Nil when none is recognisably Cancel: never guess by position, the last button of a Replace sheet replaces.
+    public static func choose(sheetIdentifier: String?, buttons: [ExtensionAlert.Button]) -> ExtensionAlert.Button? {
+        if let b = buttons.first(where: { labels.contains($0.label) }) { return b }
+        if sheetIdentifier == ExtensionAlert.identifier { return buttons.first { $0.identifier == "action-button-3" } }
+        return nil
     }
 }

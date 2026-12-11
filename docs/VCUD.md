@@ -112,7 +112,13 @@ popup, set the name, press Save, then answer the sheets Save raises:
 
 If anything fails after a panel is found, the daemon dismisses the sheets and presses the panel's Cancel, which
 also cancels the download. The error message ends with "Save panel cancelled". Chrome allows one Save panel per
-window, so a forgotten panel would block every later download in that window.
+window, so a forgotten panel would block every later download in that window. A sheet is cancelled by its
+AXCancelButton, a button labelled Cancel (or the extension sheet's `action-button-3`), else Escape; never by
+position, since the last button of a Replace sheet replaces. A failure after the panel closed (waiting for the
+file, convert) ends with "Save panel already closed": the file may be on disk.
+
+A name without an extension gets the panel's standard extension appended without a sheet (`report` is saved as
+`report.jpg`). With `waitForFile`, `name` and `path` then report the file that was written.
 
 The result holds `status`, `path` and `name` (the final name, after an extension choice), plus `replaced` and
 `extensionSheet` (`{policy, chosen, chosenExtension, standardExtension}`, or null when no sheet appeared).
