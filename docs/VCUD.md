@@ -88,3 +88,39 @@ the same method names and parameters. `status.supportsPressKey` advertises Phase
   full string value of a second element in the same app. The daemon checks
   exact UTF-8 equality immediately before AXPress. The app processes the AX
   read and press separately.
+
+## Save panels (`saveDialog`)
+
+`saveDialog {app, directory, filename, overwrite?, createDirectory?, waitForFile?, extension?, convert?}`
+answers the host app's open Save panel, for example the one Chrome shows for a download when it asks where
+to save. Since macOS 14 the panel runs in a per-host XPC service. The daemon reads and sets the panel through
+the host's AX tree, inside the window with identifier `save-panel`. It sends the Go to Folder keys to the
+service's pid. Any other method reaches that service with `app: "panel:<host bundle id>"`.
+
+Steps: cancel any confirmation sheet left over from an earlier attempt, go to `directory`, check the Where
+popup, set the name, press Save, then answer the sheets Save raises:
+
+- **Extension sheet**: `AXSheet` with identifier `AlternateExtensionAlert`. The panel raises it when the typed
+  extension is not the one the panel was opened for, for example a `.png` name on a JPEG download. Its message
+  reads "You have used the extension “.png” at the end of the name. The standard extension is “.jpg”." Its
+  buttons are `action-button-1` "Use .png", `action-button-2` "Use .jpg" and `action-button-3` "Cancel".
+  `extension: "keep"` (the default) chooses the typed extension. `extension: "native"` chooses the standard
+  one, so `x.png` is saved as `x.jpg`. The daemon picks the button by the extension its label names, and falls
+  back to the identifiers only for `keep`.
+- **Replace sheet**: pressed only with `overwrite`. Otherwise the call fails.
+- **Any other sheet**: the call fails and reports the sheet's text.
+
+If anything fails after a panel is found, the daemon dismisses the sheets and presses the panel's Cancel, which
+also cancels the download. The error message ends with "Save panel cancelled". Chrome allows one Save panel per
+window, so a forgotten panel would block every later download in that window.
+
+The result holds `status`, `path` and `name` (the final name, after an extension choice), plus `replaced` and
+`extensionSheet` (`{policy, chosen, chosenExtension, standardExtension}`, or null when no sheet appeared).
+With `waitForFile` (seconds), the daemon waits until the file has a new inode or modification time and no
+`<name>.crdownload` remains. It then adds `exists`, `bytes`, `format` (sniffed from the first bytes: png,
+jpeg, gif, webp, heic, avif, tiff, bmp, pdf) and `formatMatchesName`. When the format does not match the
+name, the result carries a `warning`: "name/format mismatch: x.png holds JPEG data".
+
+`convert: "png"` (also jpeg, tiff, heic, bmp, gif) rewrites the saved file into that format with `sips`. It
+applies only when the final name has that format's extension and the bytes are another format. It writes a
+temporary file and replaces the original atomically, then reports `convertedFrom`. It needs `waitForFile`.

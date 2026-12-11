@@ -608,13 +608,60 @@ final class Engine {
     /// The panel UI is read and set through the host's AX tree (the service mirrors it there);
     /// the one keystroke (Cmd-Shift-G, then Return in Go to Folder) goes to the panel service's pid.
     /// Params: app, directory (absolute, must exist unless createDirectory), filename,
-    /// overwrite (default false), waitForFile seconds (default 0 = do not wait; downloads finish later).
+    /// overwrite (default false), waitForFile seconds (default 0 = do not wait; downloads finish later),
+    /// extension ("keep" = keep the typed extension, default; "native" = take the panel's standard one) answers the
+    /// "You have used the extension …" sheet, convert (a format such as "png") rewrites the saved bytes into that
+    /// format when the final name has its extension but the bytes are another format (needs waitForFile).
+    /// Any failure once a panel is found cancels the panel (and its sheets): a forgotten panel blocks later downloads.
     @MainActor func saveDialog(_ p: Obj) async throws -> Any {
         let hostID = try required(p, "app")
         let host = try app(hostID)
+        let pid = host.processIdentifier
+        // Walk only the panel sheet: a full Chrome tree (web content) is thousands of nodes.
+        guard let sheet = walk(pid, limit: 3000, maxDepth: 4).first(where: { $0.details["identifier"] as? String == "save-panel" })?.e
+        else { throw fail("No Save panel is open in \(host.localizedName ?? hostID)") }
+        do {
+            return try await saveDialog(p, host: host, sheet: sheet)
+        } catch {
+            let cancelled = await cancelPanel(pid, sheet: sheet)
+            throw fail("\(error.localizedDescription); Save panel \(cancelled ? "cancelled" : "could NOT be cancelled")")
+        }
+    }
+    /// Dismisses any confirmation sheet inside the Save panel, then presses the panel's Cancel. True when it is gone.
+    @MainActor func cancelPanel(_ pid: pid_t, sheet: AXUIElement) async -> Bool {
+        for _ in 0..<3 {
+            if attr(sheet, kAXRoleAttribute) == nil { return true }
+            let nodes = walk(pid, under: sheet, limit: 1500)
+            if let alert = nodes.first(where: { $0.role == "AXSheet" }) {
+                let buttons = walk(pid, under: alert.e, limit: 50).filter { $0.role == "AXButton" }
+                if let cancel = buttons.first(where: { Self.cancelLabels.contains($0.label) }) ?? buttons.last {
+                    _ = AXUIElementPerformAction(cancel.e, kAXPressAction as CFString)
+                }
+                try? await Task.sleep(for: .milliseconds(400))
+                continue
+            }
+            guard let cancel = nodes.first(where: { $0.details["identifier"] as? String == "CancelButton" }) else { return true }
+            _ = AXUIElementPerformAction(cancel.e, kAXPressAction as CFString)
+            if await waitGone(pid, "saveAsNameTextField", 3, under: sheet) { return true }
+        }
+        return attr(sheet, kAXRoleAttribute) == nil
+    }
+    static let cancelLabels: Set<String> = ["Cancel", "キャンセル"]
+    static let replaceLabels: Set<String> = ["Replace", "置き換える", "置き換え"]
+    @MainActor func saveDialog(_ p: Obj, host: NSRunningApplication, sheet: AXUIElement) async throws -> Any {
+        let hostID = try required(p, "app")
         let directory = (try required(p, "directory") as NSString).expandingTildeInPath
         let filename = try required(p, "filename")
         let overwrite = p["overwrite"] as? Bool ?? false
+        let wait = Double(p["waitForFile"] as? Int ?? 0)
+        guard let policy = ExtensionAlert.Policy(rawValue: p["extension"] as? String ?? "keep") else {
+            throw fail("extension must be keep or native") }
+        let convert = try (p["convert"] as? String).map { s -> String in
+            guard let f = FileFormat.format(named: s), ["png", "jpeg", "tiff", "heic", "bmp", "gif"].contains(f) else {
+                throw fail("convert must be png, jpeg, tiff, heic, bmp or gif") }
+            return f
+        }
+        if convert != nil && wait <= 0 { throw fail("convert needs waitForFile") }
         guard directory.hasPrefix("/") else { throw fail("directory must be absolute") }
         guard !filename.isEmpty, !filename.contains("/"), filename != ".", filename != ".." else {
             throw fail("filename must be a plain name") }
@@ -623,16 +670,17 @@ final class Engine {
             guard p["createDirectory"] as? Bool == true else { throw fail("directory does not exist") }
             try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
         } else if !isDir.boolValue { throw fail("directory is a file") }
-        let target = (directory as NSString).appendingPathComponent(filename)
-        if FileManager.default.fileExists(atPath: target) && !overwrite { throw fail("file exists; pass overwrite") }
+        func path(_ name: String) -> String { (directory as NSString).appendingPathComponent(name) }
+        if FileManager.default.fileExists(atPath: path(filename)) && !overwrite { throw fail("file exists; pass overwrite") }
         let service = try panelService(for: host)
         let pid = host.processIdentifier
-        let mtime = { (try? FileManager.default.attributesOfItem(atPath: target)[.modificationDate] as? Date) ?? nil }
-        let before = mtime()
+        // A saved file is recognised by a new inode or modification time: Chrome renames its .crdownload over the
+        // target at the end, and the file keeps the time the download started (the click), not the time it is saved.
+        func stamp(_ path: String) -> [AnyHashable]? {
+            guard let a = try? FileManager.default.attributesOfItem(atPath: path) else { return nil }
+            return [a[.systemFileNumber] as? Int ?? -1, (a[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0]
+        }
 
-        // Walk only the panel sheet: a full Chrome tree (web content) is thousands of nodes.
-        guard let sheet = walk(pid, limit: 3000, maxDepth: 4).first(where: { $0.details["identifier"] as? String == "save-panel" })?.e
-        else { throw fail("No Save panel is open in \(host.localizedName ?? hostID)") }
         func node(_ test: (Node) -> Bool, timeout: Double = 0) async -> AXUIElement? {
             let until = Date().addingTimeInterval(timeout)
             repeat {
@@ -649,17 +697,19 @@ final class Engine {
 
         guard let name = await node(id("saveAsNameTextField"), timeout: 2) else {
             throw fail("No Save panel is open in \(host.localizedName ?? hostID)") }
-        // A Replace confirmation left over from an earlier attempt blocks Go to Folder: cancel it first.
-        if let stale = await node({ $0.role == "AXButton" && ["Cancel", "キャンセル"].contains($0.label)
-            && ($0.details["identifier"] as? String ?? "").hasPrefix("action-button") }) {
-            _ = AXUIElementPerformAction(stale, kAXPressAction as CFString)
-            try? await Task.sleep(for: .milliseconds(500))
+        // A confirmation sheet (Replace, extension) left over from an earlier attempt blocks Go to Folder: cancel it first.
+        if let stale = walk(pid, under: sheet, limit: 1500).first(where: { $0.role == "AXSheet" }) {
+            let buttons = walk(pid, under: stale.e, limit: 50).filter { $0.role == "AXButton" }
+            if let cancel = buttons.first(where: { Self.cancelLabels.contains($0.label) }) ?? buttons.last {
+                _ = AXUIElementPerformAction(cancel.e, kAXPressAction as CFString)
+                try? await Task.sleep(for: .milliseconds(500))
+            }
         }
         // Go to Folder: Cmd-Shift-G to the service (the host would treat it as Find Previous).
         try focusElement(name)
         try postKey(CGKeyCode(KeyName.code("g")!), [.maskCommand, .maskShift], pid: service.processIdentifier)
-        guard let path = await node(id("PathTextField"), timeout: 3) else { throw fail("Go to Folder did not open") }
-        try setChecked(path, directory.hasSuffix("/") ? directory : directory + "/")
+        guard let pathField = await node(id("PathTextField"), timeout: 3) else { throw fail("Go to Folder did not open") }
+        try setChecked(pathField, directory.hasSuffix("/") ? directory : directory + "/")
         try postKey(CGKeyCode(KeyName.code("return")!), [], pid: service.processIdentifier)
         guard await waitGone(pid, "GoToWindow", 3, under: sheet) else { throw fail("Go to Folder did not close") }
         // The Where popup shows the folder's display name; check it before saving.
@@ -672,34 +722,111 @@ final class Engine {
         guard let nameField = await node(id("saveAsNameTextField")) else { throw fail("Save panel closed early") }
         try setChecked(nameField, filename)
         guard let ok = await node(id("OKButton")) else { throw fail("Save button not found") }
-        // AXPress reports cannotComplete when the press opens the modal Replace sheet; judge by the result instead.
+        var finalName = filename
+        var before = stamp(path(filename))
+        // AXPress reports cannotComplete when the press opens a modal sheet; judge by the result instead.
         let pressCode = AXUIElementPerformAction(ok, kAXPressAction as CFString)
-        // An existing file brings up a Replace confirmation.
-        if let replace = await node({ $0.role == "AXButton" && ["Replace", "置き換える", "置き換え"].contains($0.label) }, timeout: 1) {
-            guard overwrite else {
-                if let cancel = await node({ $0.role == "AXButton" && ["Cancel", "キャンセル"].contains($0.label)
-                    && ($0.details["identifier"] as? String ?? "").hasPrefix("action-button") }) {
-                    _ = AXUIElementPerformAction(cancel, kAXPressAction as CFString)
+        // Answer the sheets Save can raise, in the order the panel shows them: the extension sheet
+        // ("You have used the extension .png … standard extension is .jpg"), then Replace for an existing file.
+        var extensionResult: Obj?
+        var replaced = false
+        var closed = false
+        let until = Date().addingTimeInterval(8)
+        while Date() < until {
+            if attr(sheet, kAXRoleAttribute) == nil { closed = true; break }
+            let nodes = walk(pid, under: sheet, limit: 1500)
+            if !nodes.contains(where: id("saveAsNameTextField")) { closed = true; break }
+            if let alert = nodes.first(where: { $0.role == "AXSheet" }) {
+                let buttons = walk(pid, under: alert.e, limit: 50).filter { $0.role == "AXButton" }
+                let isExtension = alert.details["identifier"] as? String == ExtensionAlert.identifier
+                let replace = buttons.first(where: { Self.replaceLabels.contains($0.label) })
+                if (isExtension && extensionResult != nil) || (replace != nil && replaced) {
+                    // Already answered; the sheet is still closing.
+                    try? await Task.sleep(for: .milliseconds(150))
+                    continue
                 }
-                throw fail("file exists; pass overwrite")
+                if isExtension {
+                    let options = buttons.map { ExtensionAlert.Button(identifier: $0.details["identifier"] as? String ?? "", label: $0.label) }
+                    guard let choice = ExtensionAlert.choose(policy, filename: filename, buttons: options),
+                          let button = buttons.first(where: { ($0.details["identifier"] as? String ?? "") == choice.button.identifier && $0.label == choice.button.label })
+                    else { throw fail("Unrecognised extension sheet: \(options.map(\.label))") }
+                    finalName = ExtensionAlert.finalName(filename, chosenExtension: choice.chosenExtension)
+                    if finalName != filename {
+                        if FileManager.default.fileExists(atPath: path(finalName)) && !overwrite {
+                            throw fail("file exists: \(finalName); pass overwrite") }
+                        before = stamp(path(finalName))
+                    }
+                    extensionResult = ["policy": policy.rawValue, "chosen": button.label,
+                                       "chosenExtension": choice.chosenExtension,
+                                       "standardExtension": choice.standardExtension as Any]
+                    _ = AXUIElementPerformAction(button.e, kAXPressAction as CFString)
+                } else if let replace {
+                    guard overwrite else { throw fail("file exists: \(finalName); pass overwrite") }
+                    replaced = true
+                    _ = AXUIElementPerformAction(replace.e, kAXPressAction as CFString)
+                } else {
+                    let texts = walk(pid, under: alert.e, limit: 50).filter { $0.role == "AXStaticText" }.map(\.label)
+                    throw fail("Unexpected sheet in the Save panel: \(texts) \(buttons.map(\.label))")
+                }
+                try? await Task.sleep(for: .milliseconds(300))
+                continue
             }
-            _ = AXUIElementPerformAction(replace, kAXPressAction as CFString)
+            try? await Task.sleep(for: .milliseconds(150))
         }
-        guard await waitGone(pid, "saveAsNameTextField", 5, under: sheet) else {
-            throw fail("Save panel did not close (AXPress \(pressCode.rawValue))") }
-        var result: Obj = ["status": "saved", "path": target]
-        let wait = Double(p["waitForFile"] as? Int ?? 0)
+        guard closed else { throw fail("Save panel did not close (AXPress \(pressCode.rawValue))") }
+        let target = path(finalName)
+        var result: Obj = ["status": "saved", "path": target, "name": finalName, "replaced": replaced,
+                           "extensionSheet": extensionResult ?? NSNull()]
         if wait > 0 {
-            let until = Date().addingTimeInterval(min(wait, 600))
-            // A replaced file counts only once its modification time moves (Chrome renames .crdownload at the end).
-            while Date() < until, mtime().map({ m in before.map { m <= $0 } ?? false }) ?? true {
+            let waitUntil = Date().addingTimeInterval(min(wait, 600))
+            // A replaced file counts only once its inode or modification time changes.
+            // Chrome writes `<name>.crdownload` and renames it at the end; wait while it is still there too.
+            func pending() -> Bool { FileManager.default.fileExists(atPath: target + ".crdownload") }
+            while Date() < waitUntil, stamp(target) == nil || stamp(target) == before || pending() {
                 try? await Task.sleep(for: .milliseconds(250))
             }
-            let size = (try? FileManager.default.attributesOfItem(atPath: target)[.size] as? Int) ?? nil
-            result["exists"] = size != nil && mtime().map({ m in before.map { m > $0 } ?? true }) == true
-            result["bytes"] = size ?? 0
+            let fresh = stamp(target).map { $0 != before } == true && !pending()
+            result["exists"] = fresh
+            result["bytes"] = ((try? FileManager.default.attributesOfItem(atPath: target)[.size] as? Int) ?? nil) ?? 0
+            if fresh {
+                var format = sniff(target)
+                if let convert, !FileFormat.nameMatches(finalName, format: format),
+                   FileFormat.nameMatches(finalName, format: convert), format != nil {
+                    try convertImage(target, to: convert)
+                    result["convertedFrom"] = format
+                    format = sniff(target)
+                    result["bytes"] = ((try? FileManager.default.attributesOfItem(atPath: target)[.size] as? Int) ?? nil) ?? 0
+                }
+                result["format"] = format ?? NSNull()
+                let matches = FileFormat.nameMatches(finalName, format: format)
+                result["formatMatchesName"] = matches
+                if !matches {
+                    result["warning"] = "name/format mismatch: \(finalName) holds \(format?.uppercased() ?? "unknown") data"
+                        + (convert == nil ? " (pass convert to rewrite it)" : " (convert \(convert!) does not apply to this name)")
+                }
+            }
         }
         return result
+    }
+    func sniff(_ path: String) -> String? {
+        guard let h = FileHandle(forReadingAtPath: path) else { return nil }
+        defer { try? h.close() }
+        return FileFormat.sniff((try? h.read(upToCount: 16)) ?? Data())
+    }
+    /// Rewrites the image at `path` in `format` with sips (bundled with macOS), through a temp file and an atomic replace.
+    func convertImage(_ path: String, to format: String) throws {
+        let dir = (path as NSString).deletingLastPathComponent
+        let tmp = (dir as NSString).appendingPathComponent(".vcu-convert-\(UUID().uuidString).\(FileFormat.extensions[format]![0])")
+        defer { try? FileManager.default.removeItem(atPath: tmp) }
+        let sips = Process()
+        sips.executableURL = URL(fileURLWithPath: "/usr/bin/sips")
+        sips.arguments = ["-s", "format", format, path, "--out", tmp]
+        sips.standardOutput = FileHandle.nullDevice
+        sips.standardError = FileHandle.nullDevice
+        try sips.run()
+        sips.waitUntilExit()
+        guard sips.terminationStatus == 0, sniff(tmp) == format else { throw fail("Could not convert the saved file to \(format)") }
+        _ = try FileManager.default.replaceItemAt(URL(fileURLWithPath: path), withItemAt: URL(fileURLWithPath: tmp))
     }
     @MainActor func waitGone(_ pid: pid_t, _ identifier: String, _ timeout: Double, under: AXUIElement) async -> Bool {
         let until = Date().addingTimeInterval(timeout)

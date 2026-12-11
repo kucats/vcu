@@ -82,9 +82,9 @@ let tools: [[String: Any]] = [
     ("captureAgentDisplay", "Capture the agent display to PNG", [:]),
     (
         "saveDialog",
-        "Answer the app's open Save panel (e.g. a Chrome download): go to an absolute directory, set the file name, press Save. app may also be panel:<bundle id> in other tools to reach the panel service.",
+        "Answer the app's open Save panel (e.g. a Chrome download): go to an absolute directory, set the file name, press Save. extension keep|native answers the 'You have used the extension' sheet (keep = the typed name, default). convert (e.g. png) rewrites the saved bytes into that format when they do not match the name (needs waitForFile). The result reports the final path, the on-disk format and any name/format mismatch. Any failure cancels the panel. app may also be panel:<bundle id> in other tools to reach the panel service.",
         ["app": "string", "directory": "string", "filename": "string", "overwrite": "boolean",
-         "createDirectory": "boolean", "waitForFile": "integer"]
+         "createDirectory": "boolean", "waitForFile": "integer", "extension": "extension", "convert": "string"]
     ),
     (
         "wakeForAction", "Temporarily wake display when asleep; refuses password lock",
@@ -98,6 +98,7 @@ let tools: [[String: Any]] = [
         case "modifiers":
             return ["type": "array", "items": ["type": "string", "enum": ["cmd", "shift", "option", "control"]]]
         case "repeat": return ["type": "integer", "minimum": 1, "maximum": 20]
+        case "extension": return ["type": "string", "enum": ExtensionAlert.Policy.allCases.map(\.rawValue)]
         case "condition":
             return ["type": "object", "required": ["handle", "equals"],
                     "properties": ["handle": ["type": "string"], "equals": ["type": "string"]]]
@@ -106,7 +107,7 @@ let tools: [[String: Any]] = [
     }
     var optional: Set<String> = ["nth", "maxNodes", "roles", "label", "identifier", "domClass",
                                  "maxDepth", "under", "modifiers", "repeat", "ifValue",
-                                 "overwrite", "createDirectory", "waitForFile"]
+                                 "overwrite", "createDirectory", "waitForFile", "extension", "convert"]
     if name == "pressKey" { optional.insert("handle") }
     return [
         "name": name, "description": description,
