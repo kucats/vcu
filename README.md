@@ -6,7 +6,7 @@ Computer use for macOS agents, built on the Accessibility API instead of screens
 - `vcu-mcp` is a thin stdio MCP server that forwards agent tool calls to `vcud` over a local socket.
 - `vcu-probe` is the measurement tool the design is based on (below). Design notes are in [docs/ENGINE-DESIGN.md](docs/ENGINE-DESIGN.md).
 
-Install (macOS 15+, Swift toolchain, a self-signed code-signing identity named `vcu Local Signing` in your keychain): `swift build -c release && scripts/install-vcud.sh`. Set `VCU_LABEL` to choose the launchd label / signing identifier (default `local.vcu.vcud`) and keep it the same across reinstalls, otherwise macOS asks for the privacy grants again. Review the script before you run it: it signs and loads a daemon that can control other apps.
+Install (macOS 15+, Swift toolchain, a self-signed code-signing identity named `vcu Local Signing` in your keychain): `swift build -c release && scripts/install-vcud.sh`. Set `VCU_LABEL` to choose the launchd label / signing identifier (default `com.kucats.vcud`) and keep it the same across reinstalls, otherwise macOS asks for the privacy grants again. Review the script before you run it: it signs and loads a daemon that can control other apps.
 
 The virtual display uses the private `CGVirtualDisplay` interface, which Apple does not document and may change. Licensed under GPL-3.0 (see LICENSE).
 

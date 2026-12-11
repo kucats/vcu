@@ -5,7 +5,7 @@ DEST="$HOME/opt/vcu"
 UID_NOW="$(id -u)"
 # The launchd label doubles as the code-signing identifier, which macOS privacy (TCC) grants bind to.
 # Keep the same VCU_LABEL across reinstalls so the Accessibility / Screen Recording grants survive.
-LABEL="${VCU_LABEL:-local.vcu.vcud}"
+LABEL="${VCU_LABEL:-com.kucats.vcud}"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 mkdir -p "$DEST" "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
 cp "$ROOT/.build/release/vcud" "$DEST/vcud"
