@@ -3,13 +3,15 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DEST="$HOME/opt/vcu"
 UID_NOW="$(id -u)"
-LABEL="com.kucats.vcud"
+# The launchd label doubles as the code-signing identifier, which macOS privacy (TCC) grants bind to.
+# Keep the same VCU_LABEL across reinstalls so the Accessibility / Screen Recording grants survive.
+LABEL="${VCU_LABEL:-local.vcu.vcud}"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 mkdir -p "$DEST" "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
 cp "$ROOT/.build/release/vcud" "$DEST/vcud"
 cp "$ROOT/.build/release/vcu-mcp" "$DEST/vcu-mcp"
-codesign -f -s 'vcu Local Signing' -i com.kucats.vcud "$DEST/vcud"
-sed "s|__VCU_HOME__|$HOME|g" "$ROOT/packaging/com.kucats.vcud.plist" > "$PLIST"
+codesign -f -s 'vcu Local Signing' -i "$LABEL" "$DEST/vcud"
+sed -e "s|__VCU_HOME__|$HOME|g" -e "s|__VCU_LABEL__|$LABEL|g" "$ROOT/packaging/vcud.plist.in" > "$PLIST"
 chmod 600 "$PLIST"
 launchctl bootout "gui/$UID_NOW/$LABEL" 2>/dev/null || true
 launchctl bootstrap "gui/$UID_NOW" "$PLIST"
