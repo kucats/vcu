@@ -1,6 +1,18 @@
 import Carbon.HIToolbox
 import Foundation
 
+/// Decodes a non-secure readValue result. Numeric switch values are not labels
+/// and must not affect handle identity or string guards on actions.
+public enum AccessibleValue {
+    public static func text(_ value: Any?, role: String?) -> String? {
+        if let text = value as? String { return text }
+        guard role == "AXCheckBox", let number = value as? NSNumber else { return nil }
+        if number == 0 { return "0" }
+        if number == 1 { return "1" }
+        return nil
+    }
+}
+
 public enum AccessibleLabel {
     /// The title of AXTitleUIElement, when available, is passed as "relatedTitle".
     public static func own(_ attributes: [String: Any]) -> String {

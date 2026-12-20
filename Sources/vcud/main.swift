@@ -86,28 +86,8 @@ final class Engine {
         }
         chmod(base.path, 0o700)
     }
-    /// Whether screen lock (password after sleep) is on. sysadminctl is a process launch, so the answer is cached
-    /// for 30 s: the power loop asks twice a second.
-    var lockCache: (at: Date, on: Bool)? = nil
-    func lockOn() -> Bool {
-        if let c = lockCache, Date().timeIntervalSince(c.at) < 30 { return c.on }
-        let on = queryLockOn()
-        lockCache = (Date(), on)
-        return on
-    }
-    func queryLockOn() -> Bool {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/sbin/sysadminctl")
-        p.arguments = ["-screenLock", "status"]
-        let pipe = Pipe()
-        p.standardOutput = pipe
-        p.standardError = pipe
-        try? p.run()
-        let d = pipe.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        let s = String(data: d, encoding: .utf8) ?? ""
-        return !s.contains("screenLock is off")
-    }
+    private let screenLock = ScreenLockStatus()
+    func lockOn() -> Bool { screenLock.isEnabled() }
     func consoleState() -> (onConsole: Bool, locked: Bool) {
         let x = CGSessionCopyCurrentDictionary() as? Obj
         let console = x?[kCGSessionOnConsoleKey as String] as? Bool ?? false
@@ -916,7 +896,7 @@ final class Engine {
         let a = try app(id)
         let pid = a.processIdentifier
         let e = try resolve(h, pid: pid)
-        if method == "readValue" { return ["value": try readString(e) ?? ""] }
+        if method == "readValue" { return ["value": try readString(e, includeCheckBox: true) ?? ""] }
         if method == "press" {
             if p["ifValue"] != nil {
                 guard let condition = p["ifValue"] as? Obj else { throw fail("Invalid ifValue") }
@@ -978,12 +958,14 @@ final class Engine {
               range.contains(value) else { throw fail("Invalid integer parameter \(key)") }
         return value
     }
-    func readString(_ e: AXUIElement) throws -> String? {
-        guard attr(e, kAXRoleAttribute) as? String != "AXSecureTextField",
-              attr(e, kAXSubroleAttribute) as? String != "AXSecureTextField" else {
+    func readString(_ e: AXUIElement, includeCheckBox: Bool = false) throws -> String? {
+        let role = attr(e, kAXRoleAttribute) as? String
+        guard role != "AXSecureTextField", attr(e, kAXSubroleAttribute) as? String != "AXSecureTextField" else {
             throw fail("Secure value unavailable")
         }
-        return attr(e, kAXValueAttribute) as? String
+        let value = attr(e, kAXValueAttribute)
+        if includeCheckBox { return AccessibleValue.text(value, role: role) }
+        return value as? String
     }
     func requirePosting() throws {
         let console = consoleState()

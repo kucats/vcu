@@ -42,6 +42,8 @@ The daemon maintains one `CGVirtualDisplay` at 1920×1080 using the Objective-C 
 
 Dark-but-awake mode defaults on to match the measured configuration: it asserts `PreventUserIdleDisplaySleep`, dims the built-in panel after 120 seconds of HID idle, restores brightness on input, and stops asserting when password screen lock is enabled. The brightness symbols are the ones used by the existing `vcu-dark` experiment. If screen lock is enabled, the daemon refuses to keep the session awake; `wakeForAction` refuses to cross that lock. The display may visibly light during awake work. Keep `KILL` available for immediate action shutdown.
 
+The daemon runs the read-only `sysadminctl -screenLock status` check on one background queue. It starts a refresh after 25 seconds and treats any result aged 30 seconds or more as expired, including across system sleep. A missing, expired, failed or unrecognised reading counts as password lock enabled. Only a single successful off verdict permits the idle display assertion. The two-second deadline applies to the helper process. Timeout cleanup targets only that child. The daemon logs changes in the failure reason without logging the command output. No lock setting is changed.
+
 ## Dock on the main display
 
 `status.dock` reports the display ID and whether it is the current main display, for example `{"display":7,"onMain":true}`. vcud uses Accessibility to read the Dock bar’s `AXList` position and size, then maps that frame to a display with `CGGetDisplaysWithRect`. An auto-hidden Dock reports its display while the bar is visible. An empty or fully offscreen frame returns `{"display":null,"onMain":null,"reason":"autohide"}`.
@@ -84,6 +86,10 @@ the same method names and parameters. `status.supportsPressKey` advertises Phase
   1–20 and defaults to 1. Each pair requires an unlocked console and Post Events
   permission. An optional handle requires that control to retain focus. The audit
   records the operation and app and omits the key.
+- `readValue {app, handle}` keeps string values intact. For `AXCheckBox` controls,
+  including macOS switches, numeric zero and one are returned as `"0"` and `"1"`.
+  A missing or mixed numeric value returns an empty string. Treat that as unknown.
+  The action guard below continues to compare strings only.
 - `press {app, handle, ifValue?: {handle, equals}}` can guard a press on the
   full string value of a second element in the same app. The daemon checks
   exact UTF-8 equality immediately before AXPress. The app processes the AX
